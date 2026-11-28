@@ -481,6 +481,11 @@ class AuditFourTest(BuiltinGuardTest):
                         "parallel ::: 'intern approve-rule R-123456'", "eval 'cd /tmp; intern disable-rule R-1'"):
             self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny", command)
 
+    def test_tabs_and_newlines_in_command_strings_are_read_again(self) -> None:
+        for command in ("su -c $'intern\tapprove L-aaaaaa' me", "eval 'x\nintern approve L-aaaaaa'",
+                        "flock -c 'intern\ttrust' /tmp/l"):
+            self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny", repr(command))
+
     def test_deny_outranks_a_pending_ask(self) -> None:
         command = f"echo $(intern list) > {self.home}/rules.cache"
         self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny")
@@ -513,6 +518,15 @@ class CodexPatchTest(unittest.TestCase):
         tool, data = codex.canonical_tool("shell", {"command": "apply_patch <<'P'\n*** Update File: x.py\nP\n"
                                                                "intern approve L-aaaaaa"})
         self.assertEqual(guard.builtin_reason(home, tool, data, "/")[0], "deny")
+
+
+class ShellPatchRuleTest(unittest.TestCase):
+    def test_edit_rules_apply_to_a_shell_patch(self) -> None:
+        rule = {"id": "R-aaaaaa", "tool": "Edit", "pattern": "^migrations/", "decision": "ask", "message": "m",
+                "lesson": "L-aaaaaa"}
+        data = {"command": "apply_patch <<'P'\n*** Update File: migrations/1.sql\nP", "paths": ["migrations/1.sql"]}
+        self.assertEqual((guard.decide([rule], "Bash", data) or {}).get("id"), "R-aaaaaa")
+        self.assertIsNone(guard.decide([rule], "Bash", {"command": "ls migrations"}))
 
 
 class SystemProgramTest(unittest.TestCase):

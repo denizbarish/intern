@@ -272,8 +272,9 @@ def _shell_reason(home: Path, command: str, cwd: str, depth: int = 0) -> Optiona
         # read it again, a few levels deep, and keep its verdict. Too deep to follow: a person decides.
         for argv, _ in parts:
             for word in argv[1:]:
-                if (" " in word or ";" in word or "&" in word or "|" in word) and _INTERN.search(word):
-                    pending.append(_shell_reason(home, word, cwd, depth + 1) if depth < 3 else
+                if _INTERN.search(word) and re.search(r"[\s;&|<>()$`'\"\\]", word):
+                    inner = word[1:] if word.startswith("$") else word  # $'...' quoting leaves a leading $
+                    pending.append(_shell_reason(home, inner, cwd, depth + 1) if depth < 3 else
                                    ("ask", "intern is named in a command nested too deep to check; a person decides"))
         if re.search(r"\$\(|`|<\(", command):
             pending.append(("ask", "intern is named inside a command substitution intern cannot follow; "
@@ -388,6 +389,11 @@ def matches(rule: Dict[str, Any], tool: str, tool_input: Any) -> bool:
 def decide(rules: List[Dict[str, Any]], tool: str, tool_input: Any) -> Optional[Dict[str, Any]]:
     """The rule that fires: a deny before an ask, else the first match in id order."""
     hits = [rule for rule in rules if matches(rule, tool, tool_input)]
+    data = tool_input if isinstance(tool_input, dict) else {}
+    if shell_tool(tool) and data.get("paths"):
+        # a shell call that applies a patch (Codex apply_patch heredoc) writes files: Edit rules apply too
+        as_edit = {"file_path": data["paths"][0], "paths": data["paths"], "new_string": data.get("command", "")}
+        hits += [rule for rule in rules if rule not in hits and matches(rule, "Edit", as_edit)]
     hits.sort(key=lambda rule: (rule.get("decision") != "deny", str(rule.get("id"))))
     return hits[0] if hits else None
 
