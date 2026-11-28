@@ -536,6 +536,9 @@ class AuditFiveTest(unittest.TestCase):
                         "su -c $'intern\\u0020approve L-1' me"):
             self.assertEqual((guard._shell_reason(home, command, "/") or ("",))[0], "deny", command)
         self.assertEqual((guard._shell_reason(home, "echo $'intern\\tlist'", "/") or ("",))[0], "ask")
+        # escapes intern's decoder may not know, and $' in any command: always at least ask
+        for command in ("su -c $'\\U00000069ntern approve L-1' me", "echo $'\\cAhi'", "ls $'x'"):
+            self.assertIn((guard._shell_reason(home, command, "/") or ("",))[0], ("ask", "deny"), command)
 
     def test_rules_see_every_patch_path(self) -> None:
         rule = {"id": "R-aaaaaa", "tool": "Edit", "pattern": "^migrations/", "decision": "ask", "message": "m",

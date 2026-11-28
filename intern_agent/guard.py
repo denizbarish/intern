@@ -233,6 +233,16 @@ def _protected_word(home: Path, word: str, cwd: str, markers: List[str]) -> bool
 
 
 def _shell_reason(home: Path, command: str, cwd: str, depth: int = 0) -> Optional[Tuple[str, str]]:
+    verdict = _shell_verdict(home, command, cwd, depth)
+    if "$'" in command:
+        # bash's $'...' escapes (\x, \u, \U, \c, octal) can spell any word; intern does not try to follow
+        # them all, so such a command always goes to a person, and a deny found inside still wins.
+        return strictest([verdict, ("ask", "the command uses $'...' quoting, which intern does not read; "
+                                           "a person decides")])
+    return verdict
+
+
+def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[Tuple[str, str]]:
     trust = ("deny", f"commands that grant trust or change rules are for a person; {SEPARATE}")
     env = ("deny", f"intern must run with the agent's environment as it is; {SEPARATE}")
     state = ("deny", f"intern protects its own state and the agents' transcripts and settings; {SEPARATE}")
@@ -293,8 +303,6 @@ def _shell_reason(home: Path, command: str, cwd: str, depth: int = 0) -> Optiona
                         inner = _ansi_c(word[1:])
                     pending.append(_shell_reason(home, inner, cwd, depth + 1) if depth < 3 else
                                    ("ask", "intern is named in a command nested too deep to check; a person decides"))
-        if ansi:
-            pending.append(("ask", "intern is named in a command with $'...' quoting; a person decides"))
         if re.search(r"\$\(|`|<\(", command):
             pending.append(("ask", "intern is named inside a command substitution intern cannot follow; "
                                    "a person decides"))
@@ -348,7 +356,7 @@ def subject(tool_input: Any, keys=_TEXT_KEYS) -> str:
         return str(tool_input or "")
     parts = [str(tool_input[key]) for key in keys if isinstance(tool_input.get(key), (str, int, float))]
     # every file a patch writes is its own line, so a rule on paths sees all of them, not only the first
-    parts += [str(path) for path in (tool_input.get("paths") or []) if isinstance(path, str)][:200]
+    parts += [str(path) for path in (tool_input.get("paths") or []) if isinstance(path, str)]
     if keys is _TEXT_KEYS:
         for edit in tool_input.get("edits") or []:
             if isinstance(edit, dict) and isinstance(edit.get("new_string"), str):
