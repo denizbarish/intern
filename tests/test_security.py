@@ -518,10 +518,12 @@ class SystemProgramTest(unittest.TestCase):
 
     def test_alias_names_are_accepted(self) -> None:
         from intern_agent import transcript
-        with mock.patch("shutil.which", return_value="/usr/bin/awk"), \
-                mock.patch("os.path.realpath", return_value="/usr/bin/mawk"), \
-                mock.patch.object(transcript, "_root_owned", return_value=True):
-            self.assertTrue(transcript._system_program("awk"))
+        for word, real in (("awk", "/usr/bin/mawk"), ("rm", "/usr/bin/gnurm"),
+                           ("cat", "/usr/lib/cargo/bin/coreutils/cat"), ("sudo", "/usr/lib/cargo/bin/sudo")):
+            with mock.patch("shutil.which", return_value=f"/usr/bin/{word}"), \
+                    mock.patch("os.path.realpath", return_value=real), \
+                    mock.patch.object(transcript, "_root_owned", return_value=True):
+                self.assertTrue(transcript._system_program(word), (word, real))
 
 
 class BackgroundTest(unittest.TestCase):

@@ -237,7 +237,9 @@ def _system_program(word: str) -> bool:
         return False
     real = os.path.realpath(found)
     name = os.path.basename(real)
-    if name != word and name not in PROGRAM_ALIASES.get(word, ()) and name not in MULTI_CALL:
+    # GNU builds under a prefixed name (Ubuntu 26.04 diverts rm to gnurm; gsed, gawk) are the same program.
+    if name not in (word, "gnu" + word, "g" + word) and name not in PROGRAM_ALIASES.get(word, ()) \
+            and name not in MULTI_CALL:
         return False  # a renamed program: /usr/local/bin/cat that is really curl
     return _root_owned(real)
 
