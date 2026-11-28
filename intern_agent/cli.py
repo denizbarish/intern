@@ -1,5 +1,6 @@
 """intern command line: lessons (add, list, show, rm), capture, distill, recall, hook, stats, rules
-(promote, rules, approve-rule, reject, disable-rule, guard), retire, restore, report, export, doctor.
+(promote, rules, approve-rule, reject, disable-rule, guard), retire, restore, report, export, doctor,
+import-review, eval, import.
 
 Commands that grant trust or change what is enforced (approve, trust, approve-rule, reject, disable-rule)
 ask a person on /dev/tty to type the id and refuse inside an agent session (agentenv.py); they record the
@@ -143,22 +144,32 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def cmd_rm(args: argparse.Namespace) -> int:
+    """A lesson with an open rule is removed only after a person confirms on /dev/tty (``--yes`` does
+    not count: removing it turns the guard rule off). Confirmation comes first, then the deletion."""
+    from . import lifecycle
+
     store, lesson = _find(args.id, args.store)
     if lesson is None:
         print(f"intern: no lesson {args.id}", file=sys.stderr)
         return 1
-    if not args.yes:
-        if not sys.stdin.isatty():
-            print("intern: refusing to delete without --yes (no terminal to confirm)", file=sys.stderr)
+    book = _book()
+    if lifecycle.open_rules(book, args.id):
+        try:
+            closed = lifecycle.close_rules_for(book, args.id)
+        except lifecycle.NotConfirmed as exc:
+            print(f"intern: rm: {exc}; nothing was removed", file=sys.stderr)
             return 2
-        answer = input(f"Delete {lesson.id} ({lesson.title})? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
-            print("kept")
-            return 1
+    else:
+        closed = []
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("intern: refusing to delete without --yes (no terminal to confirm)", file=sys.stderr)
+                return 2
+            answer = input(f"Delete {lesson.id} ({lesson.title})? [y/N] ")
+            if answer.strip().lower() not in ("y", "yes"):
+                print("kept")
+                return 1
     store.remove(args.id)
-    from . import lifecycle
-
-    closed = lifecycle.close_rules_for(_book(), args.id)
     print(f"removed {args.id}" + (f"; turned off its rules {', '.join(r.id for r in closed)}" if closed else ""))
     return 0
 
@@ -475,6 +486,130 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
+# ---- review findings, eval, import (stage 3) --------------------------------------------------------
+def cmd_import_review(args: argparse.Namespace) -> int:
+    from . import review
+
+    try:
+        text = sys.stdin.read() if args.file == "-" else Path(args.file).expanduser().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{args.file}: {exc}") from None
+    findings, skipped = review.parse(text)
+    path = Store(config.global_home(), "global").events_path
+    languages = config.load()["detect"]["languages"]
+    ids = []
+    for finding in findings:
+        if not args.dry_run:
+            ids.append(capture.capture(path, "review-finding", dict(finding, reviewer=args.reviewer), languages)["id"])
+    if args.json:
+        print(json.dumps({"findings": findings, "events": ids, "skipped": skipped}, ensure_ascii=False))
+    else:
+        for finding in findings:
+            where = finding["file"] + (f":{finding['line']}" if finding.get("line") else "")
+            print(f"{'would record' if args.dry_run else 'recorded'} {finding['severity']:8s} {where}  "
+                  f"{finding['finding'][:80]}")
+        print(f"{len(findings)} findings, {skipped} lines with | skipped")
+    return 0 if findings or not skipped else 1
+
+
+def _confirm_spend(calls: int, budget: float) -> Optional[int]:
+    if not sys.stdin.isatty():
+        print(f"intern: eval makes up to {calls} paid model calls (budget ${budget:g}); pass --yes to run it",
+              file=sys.stderr)
+        return 2
+    answer = input(f"Make up to {calls} paid model calls (budget ${budget:g})? [y/N] ")
+    return None if answer.strip().lower() in ("y", "yes") else 1
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    from . import evaluate
+
+    store, lesson = _find(args.id, args.store)
+    if lesson is None:
+        print(f"intern: no lesson {args.id}", file=sys.stderr)
+        return 1
+    settings = config.load()
+    wanted = args.cases if args.cases is not None else int(settings["eval"]["cases"])
+    if wanted < 1:
+        raise ValueError("--cases must be at least 1")
+    budget = args.budget_usd if args.budget_usd is not None else float(settings["eval"]["budget_usd"])
+    cases = evaluate.build_cases(lesson, Store(config.global_home(), "global").events_path, wanted)
+    if store.home != config.global_home() and not cases:
+        cases = evaluate.build_cases(lesson, store.events_path, wanted)
+    if not cases:
+        print(f"intern: {lesson.id} has no evidence event to replay and no context and did to build a case from",
+              file=sys.stderr)
+        return 1
+    calls = len(cases) * evaluate.CALLS_PER_CASE
+    if args.dry_run:
+        payload = {"lesson": lesson.id, "cases": len(cases), "calls": calls, "budget_usd": budget}
+        print(json.dumps(payload) if args.json else
+              f"eval {lesson.id}: {len(cases)} cases, {calls} model calls (no call made), budget ${budget:g}")
+        return 0
+    if agentenv.in_agent():
+        # An agent must not spend the user's money on its own say-so: --yes is ignored in agent sessions.
+        ok, why = agentenv.person_confirms(
+            f"intern eval {lesson.id} makes up to {calls} paid model calls (budget ${budget:g}).", lesson.id)
+        if not ok:
+            print(f"intern: {why}; run this yourself in a separate terminal", file=sys.stderr)
+            return 2
+    elif not args.yes:
+        refused = _confirm_spend(calls, budget)
+        if refused is not None:
+            return refused
+    result = evaluate.Runner(settings, budget, str(config.global_home())).run(lesson, cases, wanted).to_dict()
+    evaluate.save(config.global_home(), result)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        sys.stdout.write(evaluate.render_result(result))
+    return 0 if result["cases"] else 1
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    from . import migrate
+
+    store = Store(config.global_home(), "global")
+    titles = {migrate._norm(l.title): l.id for _, l in all_lessons(_stores())} if args.direct else None
+    notes = migrate.plan(Path(args.from_markdown).expanduser(), store.events_path, titles)
+    agent = agentenv.in_agent()
+    done = []
+    for note in notes:
+        if note.skip:
+            continue
+        if args.dry_run:
+            done.append((note, None))
+            continue
+        event = events.append(store.events_path, "manual", provenance={"agent": agent, "imported": True},
+                              **migrate.event_fields(note, args.source))
+        lesson_id = None
+        if args.direct:
+            lesson = Lesson(id=_unused_id(), title=redact(note.title), evidence=[{"event": event["id"]}],
+                            source=["papercut" if args.source == "papercut" else "manual"], untrusted=agent,
+                            context=redact(note.context), instead=redact(note.instead), why=redact(note.why))
+            store.save(lesson)
+            titles[migrate._norm(note.title)] = lesson.id  # type: ignore[index]
+            lesson_id = lesson.id
+        done.append((note, lesson_id))
+    if args.json:
+        print(json.dumps([{"file": str(n.path), "title": n.title, "skip": n.skip,
+                           "lesson": next((lid for d, lid in done if d is n), None)} for n in notes], ensure_ascii=False))
+    else:
+        verb = "would import" if args.dry_run else "imported"
+        for note, lesson_id in done:
+            print(f"{verb} {note.path.name}: {note.title}" + (f" -> {lesson_id}" if lesson_id else ""))
+        for note in notes:
+            if note.skip:
+                print(f"skipped {note.path.name}: {note.skip}")
+        print(f"{len(done)} {verb}, {sum(1 for n in notes if n.skip)} skipped")
+        if done and not args.direct and not args.dry_run:
+            print("Run `intern distill` to turn them into lessons (an LLM call).")
+        if done and agent and not args.dry_run:
+            print("Imported from inside an agent session: the lessons stay untrusted until you run "
+                  "`intern approve <id>` in your own terminal.", file=sys.stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="intern", description="Lessons a coding agent learns from its mistakes.")
     parser.add_argument("--version", action="version", version=f"intern {__version__}")
@@ -509,7 +644,7 @@ def build_parser() -> argparse.ArgumentParser:
     rm = sub.add_parser("rm", help="delete a lesson (the event log keeps a record)")
     rm.add_argument("id")
     rm.add_argument("--store", choices=("global", "project"))
-    rm.add_argument("--yes", action="store_true", help="do not ask")
+    rm.add_argument("--yes", action="store_true", help="do not ask (ignored when the lesson has a rule)")
     rm.set_defaults(func=cmd_rm)
 
     cap = sub.add_parser("capture", help="record an event from stdin JSON (hooks, the agent, scripts)")
@@ -593,6 +728,32 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--json", action="store_true")
     dr.set_defaults(func=cmd_doctor)
 
+    ir = sub.add_parser("import-review", help="record review findings from 'file:line | severity | finding | fix' lines")
+    ir.add_argument("file", help="the reviewer's report, or - for stdin")
+    ir.add_argument("--reviewer", default="review", help="who found them, e.g. code-reviewer or security")
+    ir.add_argument("--dry-run", action="store_true")
+    ir.add_argument("--json", action="store_true")
+    ir.set_defaults(func=cmd_import_review)
+
+    ev = sub.add_parser("eval", help="replay a lesson's mistakes with and without it; a blind judge scores them "
+                                     "(paid model calls)")
+    ev.add_argument("id")
+    ev.add_argument("--store", choices=("global", "project"))
+    ev.add_argument("--cases", type=int, help="how many evidence events to replay (default [eval] cases)")
+    ev.add_argument("--budget-usd", type=float, help="stop once this much is spent (default [eval] budget_usd)")
+    ev.add_argument("--dry-run", action="store_true", help="count cases and calls; call nothing")
+    ev.add_argument("--yes", action="store_true", help="do not ask before the paid calls")
+    ev.add_argument("--json", action="store_true")
+    ev.set_defaults(func=cmd_eval)
+
+    im = sub.add_parser("import", help="turn lessons you wrote in markdown (memory files, notes) into lessons")
+    im.add_argument("--from-markdown", required=True, metavar="PATH", help="a .md file or a folder of them")
+    im.add_argument("--source", choices=("papercut", "hatadan-ders", "memory"), default="memory")
+    im.add_argument("--direct", action="store_true", help="map the fields as they are; no LLM at distill")
+    im.add_argument("--dry-run", action="store_true", help="list what would be imported; write nothing")
+    im.add_argument("--json", action="store_true")
+    im.set_defaults(func=cmd_import)
+
     ex = sub.add_parser("export", help="a managed block of rules and lessons for AGENTS.md or CLAUDE.md")
     ex.add_argument("--agents-md", action="store_true", help="print the block (the only format for now)")
     ex.add_argument("--write", metavar="PATH", help="put the block into this file, replacing an earlier one")
@@ -601,7 +762,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 WRITERS = {"add", "rm", "approve", "trust", "promote", "approve-rule", "reject", "disable-rule", "retire",
-           "restore"}
+           "restore", "import"}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

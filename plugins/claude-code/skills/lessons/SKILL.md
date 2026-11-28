@@ -1,6 +1,6 @@
 ---
 name: lessons
-description: Record your own friction as a papercut with `intern capture --gate papercut` when a tool, flag, doc, skill or instruction does not work as expected (a rejected flag, a command that fails but exits 0, conflicting instructions, the same error three rounds in a row, a step that depends on one machine). Also use it when intern lessons appear in your context, when an intern rule asks about or blocks a tool call, when intern proposes a rule, and when the user asks to save something "as a rule" or "as a lesson".
+description: Record your own friction as a papercut with `intern capture --gate papercut` when a tool, flag, doc, skill or instruction does not work as expected (a rejected flag, a command that fails but exits 0, conflicting instructions, the same error three rounds in a row, a step that depends on one machine). Record code review and security review findings with `intern capture --gate review-finding` or `intern import-review`, and suggestions you leave for later with `intern capture --gate deferred`. Also use it when intern lessons appear in your context, when an intern rule asks about or blocks a tool call, when intern proposes a rule, and when the user asks to save something "as a rule" or "as a lesson".
 ---
 
 # intern
@@ -52,7 +52,42 @@ that only works on one machine. Record the friction, not the user's correction (
    trusted, never more.
 5. Verify: the command prints an event id (`E-...`). Do not mention it to the user unless asked.
 
-## 3. The user says "save this as a rule" or "remember this"
+## 3. Record review findings and deferred suggestions
+
+**Review findings.** When a review (a code-reviewer or security agent, or a review you ran) reports
+findings, record each one, so intern can count a kind of finding that keeps coming back.
+
+1. If the review printed lines in the form `file:line | severity | finding | fix`, save them to a file and
+   run `intern import-review <file> --reviewer <code-reviewer|security|...>`; `-` reads stdin.
+2. Otherwise run, per finding:
+
+   ```sh
+   intern capture --gate review-finding <<'JSON'
+   {"reviewer": "code-reviewer", "file": "src/users.ts", "line": 42, "severity": "high",
+    "finding": "N+1 query inside the loop", "fix": "load the users in one query"}
+   JSON
+   ```
+
+   `finding` is required. `severity` is `critical`, `high`, `medium`, `low` or `info`.
+3. Record what the reviewer found, in its words. Do not record findings you made up, and do not record
+   the same finding twice.
+
+Verify: `import-review` prints `N findings`, or `capture` prints an event id (`E-...`). Findings you record
+stay untrusted until the user approves the lesson.
+
+**Deferred suggestions.** When you write a suggestion to a backlog instead of doing it (a "not done"
+list in your report, a backlog note, a TODO the user asked you to leave), record it once:
+
+```sh
+intern capture --gate deferred <<'JSON'
+{"item": "add pagination to /users", "reason": "out of scope for this task", "by": "code-reviewer"}
+JSON
+```
+
+It never becomes a lesson; `intern report` counts the backlog and its age. Do not read or rewrite the
+user's backlog files for this.
+
+## 4. The user says "save this as a rule" or "remember this"
 
 1. Write the lesson from what the user said and what went wrong: a title that is the rule, `--instead`,
    and `--did`, `--why`, `--do`, `--dont`, `--tool`, `--path`, `--intent` where they apply.
@@ -60,9 +95,9 @@ that only works on one machine. Record the friction, not the user's correction (
 3. Verify with `intern show <id>` that it reads as the user meant, then tell them the id. A lesson you add
    from this session is stored as untrusted: tell the user to run `intern approve <id>` in their own
    terminal to keep it.
-4. If the user wants it enforced, propose a rule (section 4).
+4. If the user wants it enforced, propose a rule (section 5).
 
-## 4. Rules: proposals, asks and blocks
+## 5. Rules: proposals, asks and blocks
 
 A lesson broken again and again becomes a rule proposal. A rule is binding: an active `hook-check` rule
 makes the PreToolUse hook ask the user or deny the call, with a reason that starts `intern rule R-...`.
@@ -97,6 +132,9 @@ Verify: after a proposal, your reply names the rule id and both commands, and yo
 | `intern: command not found` | The CLI is not on PATH | Run the same arguments with `python3 -m intern_agent`; if that fails, ask the user to `pip install intern-agent` |
 | `intern: papercut needs ...` | A required field is empty | Fill `target`, `kind` and `happened` and run again |
 | `intern: kind must be one of ...` | Unknown `kind` | Pick the closest kind from the list, or `other` |
+| `intern: severity must be one of ...` | Unknown `severity` in a review finding | Use `critical`, `high`, `medium`, `low` or `info` |
+| `import-review` prints `0 findings` | The report is not in `file:line \| severity \| finding \| fix` lines | Record each finding with `intern capture --gate review-finding` |
+| `intern eval` exits 2 asking for `--yes` | Eval makes paid model calls | Show the user the `--dry-run` numbers; run it with `--yes` only when they asked for it |
 | `intern: stdin is not JSON` | Quoting broke the JSON | Use the `<<'JSON'` heredoc exactly as above |
 | `intern add` exits 2 with `--project needs a git repository` | Not inside a repository | Drop `--project`; the lesson goes to the global store |
 | A recalled lesson is wrong | Bad distill or outdated | Tell the user the id; they decide on `intern rm` |

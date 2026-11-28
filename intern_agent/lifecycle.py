@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import counters, events
 from .counters import Counts
@@ -112,12 +112,33 @@ def set_status(book: RuleBook, stores: List[Store], rule: Rule, status: str) -> 
     return rule
 
 
-def close_rules_for(book: RuleBook, lesson_id: str) -> List[Rule]:
-    """The lesson is gone (``intern rm``): its active rules are disabled and open proposals rejected."""
-    from . import integrity
+class NotConfirmed(ValueError):
+    """A person did not confirm on the terminal; nothing was changed."""
 
+
+def open_rules(book: RuleBook, lesson_id: str) -> List[Rule]:
+    return [rule for rule in book.for_lesson(lesson_id) if rule.status in ("active", "proposed")]
+
+
+def close_rules_for(book: RuleBook, lesson_id: str,
+                    confirm: Optional[Callable[[str, str], Tuple[bool, str]]] = None) -> List[Rule]:
+    """The lesson is going away (``intern rm``): its active rules are disabled and open proposals rejected.
+
+    Turning a rule off weakens the guard, so a person confirms first on /dev/tty by typing the lesson id,
+    the same check as ``disable-rule`` (agentenv.py). Without that, NotConfirmed is raised and no rule
+    changes. A lesson with no open rule needs no confirmation."""
+    from . import agentenv, integrity
+
+    found = open_rules(book, lesson_id)
+    if not found:
+        return []
+    ids = ", ".join(rule.id for rule in found)
+    ok, why = (confirm or agentenv.person_confirms)(f"Remove {lesson_id} and turn off its rules {ids}?", lesson_id)
+    if not ok:
+        raise NotConfirmed(f"{lesson_id} has rules {ids}; {why}")
     closed = []
-    for rule in book.for_lesson(lesson_id):
+    for rule in found:
+        rule = book.get(rule.id) or rule
         target = {"active": "disabled", "proposed": "rejected"}.get(rule.status)
         if target:
             rule.status = target

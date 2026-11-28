@@ -1,7 +1,10 @@
 """Turn a signal from a capture gate into an event.
 
 Gates (spec 6): ``user-correction`` comes from the prompt hook, ``papercut`` from the agent itself (the
-skill tells it when), ``manual`` from a person. Nothing here calls an LLM: capture must stay cheap enough
+skill tells it when), ``manual`` from a person, ``review-finding`` from a reviewer's report (a review
+agent's finding, through the command line or ``intern import-review``), ``deferred`` for a suggestion
+written to a backlog instead of being done (counted in ``intern report``, never a lesson).
+``implicit-correction`` and repeated-failure papercuts are written by the hooks only (implicit.py). Nothing here calls an LLM: capture must stay cheap enough
 to run on every prompt. Events only record; the distill step decides what becomes a lesson.
 
 Provenance (spec K7): the agent can run ``intern`` itself, so stdin is never proof of where a signal came
@@ -22,9 +25,15 @@ from typing import Any, Dict, List, Optional
 
 from . import agentenv, config, detect, events, transcript
 
-CAPTURE_GATES = ("user-correction", "papercut", "manual")
+CAPTURE_GATES = ("user-correction", "papercut", "manual", "review-finding", "deferred")
 PAPERCUT_KINDS = ("broken-flag", "wrong-doc", "silent-error", "instruction-conflict", "missing-step",
-                  "env-dependency", "flaky", "slow-or-costly", "other")
+                  "env-dependency", "flaky", "slow-or-costly", "repeated-failure", "other")
+SEVERITIES = ("critical", "high", "medium", "low", "info")
+SEVERITY_ALIASES = {"kritik": "critical", "yüksek": "high", "yuksek": "high", "orta": "medium", "düşük": "low",
+                    "dusuk": "low", "bilgi": "info", "major": "high", "minor": "low", "blocker": "critical",
+                    "med": "medium", "nit": "low", "note": "info"}
+REVIEW_FIELDS = ("reviewer", "file", "severity", "finding", "fix")
+DEFERRED_FIELDS = ("item", "reason", "by")
 PAPERCUT_FIELDS = ("target", "kind", "tried", "expected", "happened", "fix", "workaround")
 MANUAL_FIELDS = ("note", "title", "context", "did", "instead", "why", "do", "dont")
 SCOPE_FIELDS = ("tools", "intents")
@@ -46,11 +55,23 @@ def _common(data: Dict[str, Any], session: Optional[str]) -> Dict[str, Any]:
             "tool": data.get("tool") or data.get("tool_name"), "paths": _strings(data.get("paths"))}
 
 
+def severity(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    text = SEVERITY_ALIASES.get(text, text)
+    if text not in SEVERITIES:
+        raise ValueError(f"severity must be one of {', '.join(SEVERITIES)}")
+    return text
+
+
 def correction(path: Path, prompt: str, found: detect.Detection, data: Dict[str, Any],
-               from_hook: bool = True, settings: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+               from_hook: bool = True, settings: Optional[Dict[str, Dict[str, Any]]] = None,
+               gate: str = "user-correction", signal: Optional[List[str]] = None,
+               extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A ``user-correction`` event: the user's words and what the agent did just before them.
 
-    ``from_hook`` is True only for the UserPromptSubmit hook; only that path can be ``verified``.
+    ``from_hook`` is True only for the UserPromptSubmit hook; only that path can be ``verified``. The
+    prompt hook also uses this for ``implicit-correction`` (a file the agent changed, changed back), with
+    its own ``signal`` and ``extra`` fields; trust is decided the same way, from the prompt.
     """
     session = data.get("session_id") if from_hook else os.environ.get("CLAUDE_CODE_SESSION_ID")
     fields = _common(data, session)
@@ -69,7 +90,11 @@ def correction(path: Path, prompt: str, found: detect.Detection, data: Dict[str,
         provenance["verified"] = bool(last) and last[0][0].strip() == prompt.strip()
         if not provenance["verified"]:
             provenance["transcript"] = str(source)  # the prompt may not be written yet; distill checks again
-    return events.append(path, "user-correction", signal=found.matched, score=found.score, excerpt=prompt,
+    if extra:
+        fields.update({k: v for k, v in extra.items() if v})
+        provenance["source"] = "files"
+    return events.append(path, gate, signal=signal or found.matched,
+                         score=found.score if gate == "user-correction" else None, excerpt=prompt,
                          agent_action=turn.action if turn else data.get("agent_action"),
                          provenance=provenance, **fields)
 
@@ -100,7 +125,24 @@ def capture(path: Path, gate: str, data: Dict[str, Any], languages: List[str]) -
     fields = _common(data, session)
     turn = _agent_turn(session)
     outside = bool(data.get("outside")) or bool(turn and turn.outside)
-    if gate == "papercut":
+    if gate == "review-finding":
+        text = {name: str(data[name]) for name in REVIEW_FIELDS if data.get(name)}
+        if not text.get("finding", "").strip():
+            raise ValueError("review-finding needs 'finding'")
+        text["severity"] = severity(data.get("severity") or "info")
+        text.setdefault("reviewer", "review")
+        line = data.get("line")
+        if line not in (None, ""):
+            if not str(line).strip().isdigit():
+                raise ValueError("line must be a whole number")
+            text["line"] = str(int(str(line).strip()))
+        if text.get("file") and not fields["paths"]:
+            fields["paths"] = [text["file"]]
+    elif gate == "deferred":
+        text = {name: str(data[name]) for name in DEFERRED_FIELDS if data.get(name)}
+        if not text.get("item", "").strip():
+            raise ValueError("deferred needs 'item'")
+    elif gate == "papercut":
         missing = [name for name in ("target", "kind", "happened") if not str(data.get(name) or "").strip()]
         if missing:
             raise ValueError(f"papercut needs {', '.join(missing)}")

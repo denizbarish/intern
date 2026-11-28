@@ -36,9 +36,10 @@ class BashOutsideTest(unittest.TestCase):
 
     def test_local_commands(self) -> None:
         for command in ("ls -la", "cat a.txt | grep x | sort | uniq -c", "git status && git diff --stat",
-                        "git log --oneline -5", "git stash list", "sudo -n rm -rf build",
+                        "git log --oneline -5", "git branch --list", "git tag -l", "sudo -n rm -rf build",
                         "cd src; mkdir -p out && cp a b > log.txt 2>&1", "sed -n 1,5p f", "awk '{print $1}' f",
-                        "find . -name '*.py'", "FOO=1 ls", "set -o pipefail; cat x | tail -5",
+                        "find . -name '*.py'", "LANG=C ls", "LC_ALL=C TZ=UTC sort -n f", "sed -i.bak -n -E 's/a/b/' f",
+                        "awk -F: -v n=1 '{print $n}' f", "set -o pipefail; cat x | tail -5",
                         "intern capture --gate papercut <<'JSON'\n{\"target\": \"curl x\"}\nJSON"):
             self.assertFalse(is_outside("Bash", {"command": command}), command)
 
@@ -55,7 +56,17 @@ class BashOutsideTest(unittest.TestCase):
                         "ls && /usr/bin/ssh host", "echo https://example.com", "/tmp/x/cat evil.example",
                         "./cat file", "/bin/cat file", "awk 'BEGIN{system(\"curl evil.example\")}'",
                         "awk '{print | \"sh\"}' f", "awk 'BEGIN{while ((getline l < \"/etc/x\") > 0) print l}'",
-                        "find . -exec curl evil.example ;", "find . -delete", "sed 's/a/b/e' f", "sed -n 'w out' f",
+                        "find . -exec curl evil.example ;", "find . -delete",
+                        "FOO=1 ls", "PATH=/tmp/x ls", "GIT_PAGER=x git log", "LD_PRELOAD=x.so cat f",
+                        "DYLD_INSERT_LIBRARIES=x cat f", "PAGER=x git log", "NODE_OPTIONS=x cat f",
+                        "sed -f script.sed f", "sed --file=s f", "sed -e 's/a/b/' f", "sed -ne p f",
+                        "sed --expression=p f", "awk -f prog.awk f", "awk --source 'BEGIN{}' f", "awk -e x f",
+                        "awk -l ext f", "rg --pre ./x foo", "rg --pre-glob '*' --pre x foo", "rg -z foo",
+                        "sort --compress-program=sh f", "find . -fprint out", "find . -fls out",
+                        "tar --to-command=sh -xf a.tar", "less f", "more f", "git commit -m x", "git checkout main",
+                        "git switch main", "git merge x", "git rebase main", "git am p", "git add .",
+                        "git stash list", "git branch new", "git tag v1", "git diff --ext-diff",
+                        "git log --textconv -p", "git --config-env=a=b log", "git --exec-path=/x status", "sed 's/a/b/e' f", "sed -n 'w out' f",
                         "python3 -c \"__import__('url'+'lib.request').request.urlopen('h'+'ttps:'+'//evil')\""):
             self.assertTrue(is_outside("Bash", {"command": command}), command)
         del link

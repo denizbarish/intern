@@ -41,18 +41,26 @@ def load(home: Path) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def entry_sha(entry: Any) -> str:
+    """sha256 of a ``rules.cache`` entry in canonical JSON (sorted keys, no spaces)."""
+    text = json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def record(home: Path, approved: Iterable[str] = ()) -> Dict[str, Any]:
-    """Write the summary of the current state; ``approved`` adds lesson ids a person approved."""
+    """Write the summary of the current state; ``approved`` adds lesson ids a person approved.
+
+    Besides each active rule's file sha it keeps ``entries``: the sha of every ``rules.cache`` entry the
+    guard enforces, so an edit to a pattern, ``unless`` or decision in the cache alone is caught."""
     from .fsutil import write_json
     from .rules import RuleBook
 
     old = load(home) or {}
-    book = RuleBook(home)
-    data = {"rules": {rule.id: rule.sha for rule in book.all() if rule.status == "active"},
-            "trust": _sha(home / TRUST),
+    cache = RuleBook(home).refresh_cache()  # the cache and the summary come from the same read
+    data = {"rules": dict(cache["active"]), "trust": _sha(home / TRUST),
+            "entries": {str(e.get("id")): entry_sha(e) for e in cache["rules"] if isinstance(e, dict)},
             "approved": sorted(set(old.get("approved") or []) | set(approved))}
     write_json(home / NAME, data)
-    book.refresh_cache()  # keep the cache's view and the summary from the same read
     return data
 
 
@@ -61,6 +69,17 @@ def rules_ok(home: Path, active_sha: Dict[str, str]) -> bool:
     data = load(home)
     expected = (data or {}).get("rules") or {}
     return isinstance(expected, dict) and dict(expected) == dict(active_sha)
+
+
+def entries_ok(home: Path, cache_rules: Any) -> Optional[bool]:
+    """Every enforced cache entry is the one last recorded, none missing and none added. None when the
+    summary predates ``entries`` (the guard then trusts only a cache rebuilt from the rule files)."""
+    data = load(home) or {}
+    expected = data.get("entries")
+    if not isinstance(expected, dict):
+        return None
+    have = {str(e.get("id")): entry_sha(e) for e in cache_rules or [] if isinstance(e, dict)}
+    return have == expected
 
 
 def trust_ok(home: Path) -> bool:

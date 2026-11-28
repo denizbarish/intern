@@ -21,11 +21,13 @@ Lessons are plain markdown files you can read, edit, `git diff` and delete. Noth
 
 ## Status
 
-Stage 2 of 4: corrections and papercuts are captured, `distill` turns them into lessons at the end of a
-turn, and Claude Code hooks recall the lessons that apply. Every recall counts as an exposure and every
-repeat of a mistake as a violation; a lesson broken often enough is proposed as a binding rule, which
-runs only after you approve it. `intern report` shows whether lessons hold. Review findings, implicit
-signals and replay evals come next; see the [roadmap](#roadmap).
+Stage 3 of 4: corrections, papercuts, review findings and implicit signals (a tool call you rejected, a
+change you undid, the same command failing three times) are captured, `distill` turns them into lessons
+at the end of a turn, and Claude Code hooks recall the lessons that apply. Every recall counts as an
+exposure and every repeat of a mistake as a violation; a lesson broken often enough is proposed as a
+binding rule, which runs only after you approve it. `intern report` shows whether lessons hold, and
+`intern eval` replays a lesson's mistakes with and without it. Markdown notes you already keep can be
+imported. Other agents come next; see the [roadmap](#roadmap).
 
 ## Install
 
@@ -48,8 +50,9 @@ Inside Claude Code:
 (Claude Code 2.1.275 or later also takes the one-step form `/plugin install intern --marketplace denizbarish/intern`.)
 
 The plugin adds three hooks (`UserPromptSubmit`, `PreToolUse`, `Stop`), the `/intern:intern <note>`,
-`/intern:intern-report` and `/intern:intern-rules` commands, and a skill that tells the agent when to record
-a papercut and how to present a rule proposal (it never approves one itself). The hooks call `intern` from `PATH`, or
+`/intern:intern-report`, `/intern:intern-rules` and `/intern:intern-eval` commands, and a skill that tells
+the agent when to record a papercut, a review finding or a deferred suggestion, and how to present a rule
+proposal (it never approves one itself). The hooks call `intern` from `PATH`, or
 `python3 -m intern_agent` when the command is not on `PATH`, so install the package as well.
 
 Without the plugin, add the hooks to `~/.claude/settings.json` yourself:
@@ -120,6 +123,66 @@ the standard library alone.
 4. **Check.** `intern stats` shows events per gate, what distill decided, and the false positive rate of
    the correction patterns (candidates the LLM rejected).
 
+### More capture gates
+
+- **Implicit corrections**, from signals the agent cannot fake by typing. The `Stop` hook reads the new
+  part of the session's own transcript (from where the last Stop stopped, at most 2 MB back) for tool calls
+  you rejected at the permission prompt (with the reason you typed, if any). It also notes the files the
+  agent changed with Edit or Write and their sha256 before and after. When your next prompt arrives and
+  one of those files is back to its pre-agent content, or changed and your prompt is short or reads like a
+  correction, that is an `implicit-correction` event. At most 20 files of at most 2 MB are hashed.
+- **Repeated failures.** The same Bash command failing three times in a session becomes a papercut of
+  kind `repeated-failure`. The command and its output are the agent's own text, so the lesson waits as
+  untrusted for `intern approve`.
+- **Review findings.** A reviewer's findings, one event each, either as JSON or from a report in the
+  `file:line | severity | finding | fix` line format (Turkish severities such as `yüksek` work too). The
+  same kind of finding coming back is a violation of the lesson it formed: the measure of "fix a
+  recurring finding at its source".
+
+  ```sh
+  intern capture --gate review-finding <<'JSON'
+  {"reviewer": "code-reviewer", "file": "src/users.ts", "line": 42, "severity": "high",
+   "finding": "N+1 query inside the loop", "fix": "load the users in one query"}
+  JSON
+  intern import-review review.md --reviewer security     # --dry-run lists what it found
+  ```
+
+- **Deferred suggestions.** `intern capture --gate deferred` with `{"item": "...", "reason": "...",
+  "by": "..."}` records a suggestion that went to a backlog instead of being done. It never becomes a
+  lesson; `intern report` counts the backlog, its age and the items deferred more than once.
+
+### Eval: does a lesson change what the agent does?
+
+```sh
+intern eval L-971b3d --dry-run          # cases and model calls; calls nothing
+intern eval L-971b3d --cases 8 --budget-usd 0.50
+```
+
+Each case is the situation just before one of the lesson's own mistakes (the lesson's context, the tool
+and files, the agent's earlier steps). It is asked twice, without the lesson and with it as recall would
+show it, and a judge gets both answers as A and B, in random order and without knowing which had the
+lesson, and says whether each repeated the mistake. The result is the repeat rate per arm, the
+difference and 95% intervals, saved to `evals.jsonl`; `intern report` shows the newest per lesson.
+
+**Every case is three paid model calls.** The run asks before spending (`--yes` skips the question),
+reads `total_cost_usd` from `claude -p --output-format json` and stops before the call that would pass the
+budget. A command that reports no cost cannot be held to the budget; the result says so. With fewer than
+10 cases the intervals are wide: read the result as a hint. These are repair cases (the same situation
+again), not new tasks.
+
+### Import notes you already keep
+
+```sh
+intern import --from-markdown ~/notes/lessons --dry-run   # what would come in, and what is skipped
+intern import --from-markdown ~/notes/lessons             # events; the next distill writes the lessons
+intern import --from-markdown ~/notes/push.md --direct    # write the lessons now, fields mapped as is
+```
+
+Two shapes are read: memory files with frontmatter (`name`, `description`, `type` or `metadata.type`;
+only `feedback`, `lesson`, `rule` and `papercut` files), and free markdown with `**Why:**` or
+`**How to apply:**` labels. Anything else is skipped, and so is a file imported before. Run from inside an
+agent session, the imported lessons stay untrusted until `intern approve`.
+
 ### Counting, rules and approval
 
 - **Exposure.** Each lesson a hook puts into context is one `exposure` line in `stats.jsonl`.
@@ -149,7 +212,8 @@ process. Rule files that fail these checks when loaded are skipped and the guard
   intern guard --test R-d9decb 'cat log | tail -5 && git push'
   ```
 
-  `intern rm <lesson>` also turns off that lesson's rules.
+  `intern rm <lesson>` also turns off that lesson's rules; when it has an active or proposed rule, it asks
+  you to type the lesson id on the terminal first, ignores `--yes`, and removes nothing without it.
 
 - **Guard.** Before every tool call the hook checks the active `hook-check` rules (from `rules.cache`)
   against the tool input. A Bash command (and any `mcp__*` tool whose name contains bash, shell, exec,
@@ -232,8 +296,10 @@ Layers inside intern, always on:
   with `env -u`, `env -i`, `unset`, `script` or `INTERN_DISTILLING=`, `INTERN_HOME=` or
   `CLAUDE_CONFIG_DIR=` is denied with "run this yourself in a separate terminal". Bash detection is
   text-based: it stops the obvious routes, not an obfuscated one.
-- **Integrity.** `integrity.json` records each active rule's sha256, the trust list's sha256 and the
-  lessons you approved. When the live state differs, the guard asks before every shell and edit call
+- **Integrity.** `integrity.json` records each active rule's sha256, the sha256 of each enforced
+  `rules.cache` entry, the trust list's sha256 and the lessons you approved. A cache entry that was
+  edited, removed or added is rebuilt from the rule files; when those differ from the record as well, the
+  guard asks. When the live state differs, the guard asks before every shell and edit call
   ("intern state changed outside intern; run `intern doctor`"), and recall shows only lessons you
   approved or that came from a verified correction. The agent can rewrite this file too.
 - **Verified corrections.** A correction is trusted only when the hook's `transcript_path` is the
@@ -273,6 +339,13 @@ critical_categories = ["security", "data-loss", "outbound", "deploy"]
 [retire]
 days = 90
 
+[eval]
+command = ""               # "" means INTERN_LLM_CMD or [distill] command
+judge_command = ""         # "" means the same command as the answers
+cases = 5
+budget_usd = 1.0
+timeout_seconds = 300
+
 [claude]
 config_dir = ""            # set when CLAUDE_CONFIG_DIR is not ~/.claude, or corrections are never verified
 ```
@@ -296,7 +369,8 @@ settings files (`--setting-sources ""`), which keeps your hooks and plugins out 
 | `rules.cache` | The active hook-check rules, for the PreToolUse hook; rebuilt when a rule file is newer |
 | `archive/` | Retired lessons; `intern restore <id>` moves one back |
 | `state.json` | How far distill has read the event log |
-| `sessions/` | Lessons already shown per Claude Code session; files older than 7 days are removed |
+| `sessions/` | Per Claude Code session: lessons already shown, where the Stop hook stopped reading the transcript and the failing-command counts (`.scan.json`), the files the agent changed with their sha256 (`.edits.jsonl`); files older than 7 days are removed |
+| `evals.jsonl` | `intern eval` results, one line per run |
 
 ## Roadmap
 
@@ -305,7 +379,7 @@ settings files (`--setting-sources ""`), which keeps your hooks and plugins out 
 | 0 | Store, schema, `add` / `list` / `show` / `rm` |
 | 1 | Capture hooks (corrections, agent friction), `distill` at session end, `recall` for Claude Code |
 | 2 | Exposure and violation counters, `promote`, `guard` (binding checks), approval, retirement, `report`, `export --agents-md` (done) |
-| 3 | Review findings and implicit signals (reverts, rejected tool calls), `eval` (replay with and without a lesson) |
+| 3 | Review findings, implicit signals (rejected tool calls, reverts, repeated failures), deferred backlog, `eval` (blind replay with and without a lesson), `import --from-markdown` (done) |
 | 4 | Codex and other `AGENTS.md` agents (adapter, on top of `export --agents-md`) |
 
 ## Design rules
@@ -321,7 +395,11 @@ settings files (`--setting-sources ""`), which keeps your hooks and plugins out 
   `$CLAUDE_CONFIG_DIR/projects` only, symlinks resolved). A papercut, a `capture` or an `intern add` run
   inside an agent session is stored as `untrusted` until you run `intern approve <id>` in your own
   terminal. Bash calls count as reading outside content unless every command in them is on a short list
-  of local programs.
+  of local programs, with no option that loads a script or runs another program (`sed -f`, `awk -f`,
+  `rg --pre`, `sort --compress-program`, `find -exec`), no prefix assignment other than `LANG`, `LC_*`,
+  `TZ`, `NO_COLOR`, `CI`, `FORCE_COLOR` and `PYTHONDONTWRITEBYTECODE`, and for git only read-only
+  subcommands that run no hooks or filters (`status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`,
+  `blame`, `branch --list`, `tag --list`).
 - Binding rules need your approval; soft lessons do not. `approve`, `trust`, `approve-rule`, `reject` and
   `disable-rule` refuse inside an agent session.
 - Recall is scoped and budgeted: at most a few lessons per turn, within a token budget.

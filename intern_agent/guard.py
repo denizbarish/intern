@@ -21,7 +21,10 @@ The PreToolUse hook calls ``run`` before recall, in this order:
 
 Shell-like MCP tools (``mcp__...`` with bash, shell, exec, run or terminal in the name) count as Bash.
 ``INTERN_DISTILLING`` does not turn the guard off. The cache is trusted only while it is newer than the
-rules folder and every rule file; when stale it is rebuilt once from the files.
+rules folder and every rule file; when stale it is rebuilt once from the files. Each enforced cache
+entry must also hash to the sha ``integrity.json`` recorded for it; when one differs, is missing or was
+added, the cache is rebuilt from the rule files, and if those do not match the record either, every
+guarded call is asked about.
 """
 from __future__ import annotations
 
@@ -239,6 +242,23 @@ def active(home: Path) -> List[Dict[str, Any]]:
     return [rule for rule in state(home)["rules"] if isinstance(rule, dict)]
 
 
+def _rebuilt(home: Path) -> Optional[Dict[str, Any]]:
+    """The cache rebuilt from the rule files, when those match ``integrity.json`` (file shas and, if
+    recorded, entry shas); else None."""
+    from . import integrity
+    from .rules import RuleBook
+
+    try:
+        data = RuleBook(home).refresh_cache()
+    except Exception:  # noqa: BLE001 - a failure here must ask
+        return None
+    if data.get("broken") or not integrity.rules_ok(home, data.get("active") or {}):
+        return None
+    if integrity.entries_ok(home, data.get("rules")) is False:
+        return None
+    return data
+
+
 def _output(decision: str, why: str) -> str:
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                               "permissionDecisionReason": why}}, ensure_ascii=False)
@@ -279,6 +299,12 @@ def run(home: Path, data: Dict[str, Any]) -> str:
         if not integrity.rules_ok(home, current.get("active") or {}):
             _record(home, data, "ask", "integrity")
             return _output("ask", f"intern: {ASK_TAMPER}")
+        recorded = integrity.entries_ok(home, current.get("rules"))
+        if recorded is False or (recorded is None and current.get("rules")):
+            current = _rebuilt(home)  # the cache's entries differ from the record: trust only the rule files
+            if current is None:
+                _record(home, data, "ask", "integrity")
+                return _output("ask", f"intern: {ASK_TAMPER}")
     rules = [rule for rule in current["rules"] if isinstance(rule, dict)]
     effective = "Bash" if shell_tool(tool) else tool
     relevant = [rule for rule in rules if rule.get("tool") in ("*", effective)]

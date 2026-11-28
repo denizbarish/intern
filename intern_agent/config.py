@@ -27,6 +27,9 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
     "promote": {"threshold": 2, "critical_threshold": 1,
                 "critical_categories": ["security", "data-loss", "outbound", "deploy"]},
     "retire": {"days": 90},
+    # intern eval: "" means the distill command (or INTERN_LLM_CMD) for the replayed answers, and the same
+    # command again for the blind judge. Every case costs three calls.
+    "eval": {"command": "", "judge_command": "", "cases": 5, "budget_usd": 1.0, "timeout_seconds": 300},
     # Set when Claude Code runs with CLAUDE_CONFIG_DIR pointing elsewhere; corrections are verified only
     # against transcripts in ~/.claude or this folder.
     "claude": {"config_dir": ""},

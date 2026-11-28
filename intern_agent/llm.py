@@ -12,7 +12,7 @@ import os
 import re
 import shlex
 import subprocess
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 _FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.S)
 
@@ -30,6 +30,11 @@ def command(settings: Dict[str, Dict[str, Any]]) -> str:
 
 
 def run(cmd: str, prompt: str, timeout: float, cwd: Optional[str] = None) -> Dict[str, Any]:
+    return parse_reply(call(cmd, prompt, timeout, cwd))
+
+
+def call(cmd: str, prompt: str, timeout: float, cwd: Optional[str] = None) -> str:
+    """The command's stdout for ``prompt`` on stdin; LLMError when it cannot run or fails."""
     argv = shlex.split(cmd)
     if not argv:
         raise LLMError("the distill command is empty")
@@ -46,7 +51,31 @@ def run(cmd: str, prompt: str, timeout: float, cwd: Optional[str] = None) -> Dic
     if done.returncode != 0:
         last = (done.stderr or done.stdout or "").strip().splitlines()[-1:] or ["no output"]
         raise LLMError(f"{argv[0]} exited {done.returncode}: {last[0][:300]}")
-    return parse_reply(done.stdout)
+    return done.stdout
+
+
+def answer(cmd: str, prompt: str, timeout: float, cwd: Optional[str] = None) -> Tuple[str, Optional[float]]:
+    """The model's reply text and its cost in USD, for free-form replies (``intern eval``).
+
+    ``claude -p --output-format json`` wraps the reply in an envelope with ``result`` and
+    ``total_cost_usd``; a command that prints bare text has no known cost (None)."""
+    stdout = call(cmd, prompt, timeout, cwd)
+    try:
+        data = json.loads(stdout.strip())
+    except ValueError:
+        return stdout.strip(), None
+    if isinstance(data, dict) and ("result" in data or "is_error" in data):
+        if data.get("is_error"):
+            raise LLMError(f"the model reported an error: {str(data.get('result') or data.get('subtype'))[:300]}")
+        cost = data.get("total_cost_usd")
+        cost = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+        return str(data.get("result") or ""), cost
+    return stdout.strip(), None
+
+
+def parse_object(text: str) -> Dict[str, Any]:
+    """One JSON object from a reply that may wrap it in a code fence or prose; ReplyError if none."""
+    return _object(text)
 
 
 def _object(text: str) -> Dict[str, Any]:

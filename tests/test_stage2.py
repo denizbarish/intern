@@ -209,11 +209,31 @@ class ApprovalTest(Stage2Case):
         rule_id = self.propose()
         with person_types(rule_id):
             self.cli("approve-rule", rule_id)
-        code, out, _ = self.cli("rm", "L-aaaaaa", "--yes")
+        with person_types("L-aaaaaa"):
+            code, out, _ = self.cli("rm", "L-aaaaaa", "--yes")
         self.assertEqual(code, 0)
         self.assertIn(rule_id, out)
         self.assertEqual(self.book.get(rule_id).status, "disabled")
         self.assertEqual(self.pre_tool("git push")[1], "")  # integrity recorded: no tamper ask either
+
+    def test_rm_with_a_rule_needs_a_person_even_with_yes(self) -> None:
+        rule_id = self.propose()
+        with person_types(rule_id):
+            self.cli("approve-rule", rule_id)
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "agent"
+        try:
+            with person_types("L-aaaaaa"):  # the agent cannot answer for a person
+                code, _, err = self.cli("rm", "L-aaaaaa", "--yes")
+        finally:
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        self.assertEqual(code, 2)
+        self.assertIn("nothing was removed", err)
+        self.assertTrue(self.store.has("L-aaaaaa"))
+        self.assertEqual(self.book.get(rule_id).status, "active")
+        with person_types("wrong"):
+            self.assertEqual(self.cli("rm", "L-aaaaaa", "--yes")[0], 2)
+        self.assertEqual(self.book.get(rule_id).status, "active")
+        self.assertEqual(self.cli("rm", "L-bbbbbb", "--yes")[0], 1)  # no such lesson
 
     def test_promote_refuses_untrusted_and_bad_patterns(self) -> None:
         self.lesson("L-eeeeee", "From a web page", untrusted=True, instead="x")
@@ -292,6 +312,43 @@ class GuardTest(Stage2Case):
         self.assertEqual(out["permissionDecision"], "ask")
         self.assertIn("changed outside intern", out["permissionDecisionReason"])
         self.assertEqual(guard.read_cache(self.home)["rules"][0]["decision"], "deny")  # rebuilt by the hook
+
+    def _edit_cache(self, change) -> None:
+        path = self.home / guard.CACHE
+        stamp = path.stat().st_mtime
+        data = json.loads(path.read_text(encoding="utf-8"))
+        change(data)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        os.utime(path, (stamp + 1, stamp + 1))  # still newer than the rule files: not stale
+
+    def test_cache_entry_edited_or_removed_is_rebuilt_from_rule_files(self) -> None:
+        rule = self.active_rule()
+        for change in (lambda d: d["rules"][0].update(pattern="never-matches"),
+                       lambda d: d["rules"][0].update(decision="allow"),
+                       lambda d: d["rules"].clear()):
+            self._edit_cache(change)
+            out = self.decision(self.pre_tool("git push")[1])
+            self.assertEqual(out["permissionDecision"], "ask")
+            self.assertIn(rule.id, out["permissionDecisionReason"])  # the real rule, from its file
+            self.assertEqual(guard.read_cache(self.home)["rules"][0]["pattern"], rule.pattern)
+
+    def test_cache_and_rule_file_both_edited_asks(self) -> None:
+        rule = self.active_rule()
+        path = self.home / "rules" / f"{rule.id}.md"
+        path.write_text(path.read_text(encoding="utf-8").replace("git", "gat"), encoding="utf-8")
+        self.book.refresh_cache()  # cache and file agree, integrity.json does not
+        out = self.decision(self.pre_tool("ls")[1])
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertIn("changed outside intern", out["permissionDecisionReason"])
+
+    def test_forged_entries_in_integrity_ask(self) -> None:
+        self.active_rule()
+        data = integrity.load(self.home)
+        data["entries"] = {k: "0" * 64 for k in data["entries"]}
+        (self.home / integrity.NAME).write_text(json.dumps(data), encoding="utf-8")
+        out = self.decision(self.pre_tool("ls")[1])
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertIn("changed outside intern", out["permissionDecisionReason"])
 
     def test_cache_stamp_is_the_newest_source(self) -> None:
         rule = self.active_rule()

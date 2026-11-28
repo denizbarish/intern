@@ -34,17 +34,33 @@ _URL = re.compile(r"\b[a-z][a-z0-9+.-]{1,20}://\[?([^/\s:'\"\]]+)", re.I)
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 # Bash is fail-closed too: a command is local only when every segment (split at |, &&, ||, ;, & and
 # newlines) runs a program named here, found on PATH in a system folder under its own name (a copy or
-# link of curl named "cat" does not pass), with no option that runs other programs. Anything that runs
-# project code (make, npm run, pytest, python, node) counts as outside: that code can fetch anything.
+# link of curl named "cat" does not pass), with no option that loads a script or runs other programs
+# (sed/awk -f and -e, rg --pre, sort --compress-program, find -exec and -fprint, git hooks and filters)
+# and no prefix assignment outside a short safe list (PATH=, GIT_*=, PAGER= and the like are outside).
+# Anything that runs project code (make, npm run, pytest, python, node) counts as outside: that code can fetch anything.
 LOCAL_COMMANDS = {"ls", "cat", "head", "tail", "grep", "rg", "find", "sed", "awk", "wc", "sort", "uniq", "cut",
                   "tr", "mkdir", "cp", "mv", "rm", "touch", "chmod", "diff", "jq", "tee", "stat", "basename",
                   "dirname", "realpath", "date", "which", "du"}
 BUILTINS = {"cd", "echo", "printf", "pwd", "true", "false", "test", "[", "set", "export"}  # the shell's own
 SYSTEM_BIN = ("/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin")
 WRAPPERS = {"sudo", "time", "nice"}
-GIT_LOCAL = {"status", "diff", "log", "show", "add", "commit", "branch", "checkout", "switch", "rev-parse",
-             "ls-files", "blame", "restore", "reset", "merge", "rebase", "tag"}
-_FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}
+# git: only read-only subcommands that run no hooks, filters or configured programs. commit, merge,
+# rebase, checkout, switch, pull, am and push run hooks; add and restore run clean/smudge filters.
+GIT_LOCAL = {"status", "diff", "log", "show", "rev-parse", "ls-files", "blame"}
+GIT_LISTS = {"branch": {"--list", "-l", "-a", "-r", "-v", "-vv", "--all", "--remotes", "--show-current"},
+             "tag": {"--list", "-l"}}  # local only when every argument is one of these
+_GIT_RUNS = re.compile(r"^--(?:ext-diff|textconv)\b")
+_FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
+# Command prefix assignments: only these leave a program's behaviour alone (PATH, LD_*, DYLD_*, GIT_*,
+# PAGER, EDITOR, PYTHONPATH, NODE_OPTIONS and every other name can make it run something else).
+_SAFE_ASSIGN = re.compile(r"(?:LANG|LC_[A-Z]+|TZ|NO_COLOR|CI|PYTHONDONTWRITEBYTECODE|FORCE_COLOR)=")
+# Options that load a script or start a program, per command.
+_SED_SHORT = set("nErsuz")
+_SED_LONG = {"--quiet", "--silent", "--regexp-extended", "--separate", "--unbuffered", "--null-data", "--posix",
+             "--debug", "--sandbox"}
+_AWK_OPTIONS = {"-F", "-v", "--field-separator", "--assign"}  # every other awk option is outside
+_RG_RUNS = re.compile(r"^(?:--pre(?:-glob)?|--search-zip|-[a-zA-Z]*z[a-zA-Z]*)(?:=|$)")
+_SORT_RUNS = re.compile(r"^--compress-program")
 _AWK_RUNS = re.compile(r"\bsystem\b|\bgetline\b|\|")
 _SED_RUNS = re.compile(r"(^|[;{}\n])\s*[0-9,$/]*[ewrRW]\b|/[gpIiMm0-9]*[ewW](\s|;|$)")
 READ_TOOLS = {"Read", "NotebookRead", "Grep", "Glob", "LS"}
@@ -208,16 +224,61 @@ def _system_program(word: str) -> bool:
     return os.path.basename(os.path.realpath(found)) == word
 
 
+def _sed_options_local(args: List[str]) -> bool:
+    for arg in args:
+        if arg == "--" or not arg.startswith("-") or arg == "-":
+            continue
+        if arg.startswith("--"):
+            if arg.split("=", 1)[0] not in _SED_LONG and not arg.startswith("--in-place"):
+                return False  # --file, --expression and anything unknown
+        elif not arg.startswith("-i") and not set(arg[1:]) <= _SED_SHORT:
+            return False  # -f, -e and clusters holding them
+    return True
+
+
+def _awk_options_local(args: List[str]) -> bool:
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if not arg.startswith("-") or arg == "-":
+            continue
+        if arg == "--":
+            break
+        name = arg.split("=", 1)[0]
+        if name in _AWK_OPTIONS:
+            skip = "=" not in arg
+        elif arg[:2] in ("-F", "-v"):
+            continue  # -F, and -vname=value
+        else:
+            return False  # -f, -e, -E, -i, -l, --source, --include, --load, ...
+    return True
+
+
+def _git_local(args: List[str]) -> bool:
+    if not args or args[0].startswith("-"):
+        return not args  # global options (-c, -C, --config-env, --exec-path, ...) can run anything
+    sub, rest = args[0], args[1:]
+    if sub in GIT_LISTS:
+        return all(arg in GIT_LISTS[sub] for arg in rest)
+    if sub not in GIT_LOCAL:
+        return False
+    return not any(_GIT_RUNS.match(arg) for arg in rest)
+
+
 def _local_argv(argv: List[str]) -> bool:
     words = list(argv)
     while words and _ASSIGNMENT.match(words[0]):
+        if not _SAFE_ASSIGN.match(words[0]):
+            return False
         words.pop(0)
     while words and words[0] in WRAPPERS:
         words.pop(0)
         while words and (words[0].startswith("-") or words[0].isdigit()):
             words.pop(0)
     if not words:
-        return True  # only assignments
+        return True  # only (safe) assignments
     name, args = words[0], words[1:]
     if name in BUILTINS:
         return True
@@ -228,17 +289,19 @@ def _local_argv(argv: List[str]) -> bool:
     if not _system_program(name):
         return False
     if name == "git":
-        if not args or args[0].startswith("-"):
-            return not args  # global options (-c, -C, --exec-path, ...) can run anything
-        if args[0] == "stash":
-            return args[1:2] == ["list"]
-        return args[0] in GIT_LOCAL
+        return _git_local(args)
     if name == "find":
         return not _FIND_RUNS & set(args)
     if name == "awk":
-        return not any(_AWK_RUNS.search(arg) for arg in args if not arg.startswith("-"))
+        return _awk_options_local(args) and \
+            not any(_AWK_RUNS.search(arg) for arg in args if not arg.startswith("-"))
     if name == "sed":
-        return not any(_SED_RUNS.search(arg) for arg in args if not arg.startswith("-"))
+        return _sed_options_local(args) and \
+            not any(_SED_RUNS.search(arg) for arg in args if not arg.startswith("-"))
+    if name == "rg":
+        return not any(_RG_RUNS.match(arg) for arg in args)
+    if name == "sort":
+        return not any(_SORT_RUNS.match(arg) for arg in args)
     return True
 
 

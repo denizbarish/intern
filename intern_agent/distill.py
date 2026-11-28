@@ -37,7 +37,8 @@ from .retrieve import search_text
 from .store import Store, all_lessons
 from .textsim import BM25
 
-CANDIDATE_GATES = ("user-correction", "papercut", "manual")
+CANDIDATE_GATES = ("user-correction", "implicit-correction", "papercut", "manual", "review-finding")
+PROMPT_GATES = ("user-correction", "implicit-correction")  # their excerpt is the user's own words
 EXISTING_LIMIT = 100  # lessons listed by title in the prompt, most recently refreshed first
 SIMILAR = 5
 MAX_ATTEMPTS = 3
@@ -117,7 +118,7 @@ def verify_later(event: Dict[str, Any]) -> bool:
 
     provenance = event.get("provenance") if isinstance(event.get("provenance"), dict) else {}
     when = _parse_ts(event.get("ts"))
-    if event.get("gate") != "user-correction" or not provenance.get("transcript") or when is None:
+    if event.get("gate") not in PROMPT_GATES or not provenance.get("transcript") or when is None:
         return False
     for text, stamp in transcript.human_messages(provenance["transcript"]):
         sent = _parse_ts(stamp)
@@ -133,14 +134,17 @@ def untrusted(event: Dict[str, Any]) -> bool:
     Trust needs a source that is hard for the agent to forge. A user correction is trusted only when its
     text is the last human message of this session's own transcript (``verified``, or found there now);
     that is a defence layer, not a boundary, since an agent allowed to write ``~/.claude/projects`` could
-    write a transcript too (``intern doctor`` recommends denying that). A papercut or manual
-    note is trusted only when it was not written from inside an agent session, and a papercut also needs
-    its turn checked. Any turn that read outside content is untrusted.
+    write a transcript too (``intern doctor`` recommends denying that). An implicit correction follows
+    the same rule. A papercut, manual note or review finding is trusted only when it was not written
+    from inside an agent session, and a papercut also needs its turn checked. Any turn that read outside
+    content is untrusted.
     """
     provenance = event.get("provenance") if isinstance(event.get("provenance"), dict) else {}
     if provenance.get("outside"):
         return True
-    if event.get("gate") == "user-correction":
+    if event.get("gate") in PROMPT_GATES:
+        # a rejection is verified when the Stop hook read it from the session's own transcript; a file
+        # change carries the prompt that followed it, checked like a correction
         return provenance.get("verified") is not True and not verify_later(event)
     if provenance.get("agent"):
         return True
@@ -327,7 +331,8 @@ class Distiller:
             data = {key: event[key] for key in ("gate", "project", "excerpt", "tool", "paths",
                                                 "signal", "target", "kind", "tried", "expected", "happened",
                                                 "fix", "workaround", "note", "title", "context", "did", "instead",
-                                                "why", "do", "dont") if event.get(key)}
+                                                "why", "do", "dont", "rejected", "reverted", "reviewer", "file",
+                                                "line", "severity", "finding") if event.get(key)}
             if index is not None:
                 query = " ".join(str(v) for v in data.values())
                 ranked = sorted(zip(index.scores(query), recent), key=lambda pair: -pair[0])

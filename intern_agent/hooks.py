@@ -1,11 +1,14 @@
 """Claude Code adapter: what ``intern hook <event>`` does with a hook's JSON input.
 
-- ``user-prompt`` (UserPromptSubmit): records a correction candidate when the prompt looks like one, then
-  adds the lessons that match the prompt as ``additionalContext``.
+- ``user-prompt`` (UserPromptSubmit): records a correction candidate when the prompt looks like one, and
+  an implicit correction when a file the agent changed was changed back (implicit.py), then adds the
+  lessons that match the prompt as ``additionalContext``.
 - ``pre-tool`` (PreToolUse): entry.py runs the guard first (guard.py); when it asks or denies, the hook
   ends there. Otherwise this adds the lessons scoped to the tool about to run (``Bash:git push`` right
   before the push).
-- ``stop`` (Stop): starts ``intern distill`` in the background when new candidates are waiting.
+- ``stop`` (Stop): reads the new part of the transcript for rejected tool calls, repeated failing
+  commands and the files the agent changed (implicit.py), then starts ``intern distill`` in the
+  background when new candidates are waiting.
 
 Each lesson put into context is written once to the global ``stats.jsonl`` as an ``exposure``
 (counters.py), and at most once per session (``sessions/<session_id>.jsonl``). When ``integrity.json``
@@ -104,10 +107,27 @@ def user_prompt(data: Dict[str, Any], settings: Dict[str, Dict[str, Any]]) -> st
     prompt = str(data.get("prompt") or "")
     cwd = str(data.get("cwd") or os.getcwd())
     found = detect.detect(prompt, settings["detect"]["languages"])
+    events_path = Store(config.global_home(), "global").events_path
     if found.candidate:
-        capture.correction(Store(config.global_home(), "global").events_path, prompt, found, data, settings=settings)
+        capture.correction(events_path, prompt, found, data, settings=settings)
+    _implicit(data, prompt, found, events_path, settings)
     query = retrieve.Query(prompt=prompt, cwd=cwd, project=capture.project_name(cwd))
     return _output("UserPromptSubmit", _recall(data, query, settings, tool_only=False))
+
+
+def _implicit(data: Dict[str, Any], prompt: str, found: detect.Detection, events_path: Path,
+              settings: Dict[str, Dict[str, Any]]) -> None:
+    """A file the agent changed is different now: the user undid or redid its work (implicit.py)."""
+    from . import implicit
+
+    changed = implicit.changed_files(config.global_home(), data.get("session_id"))
+    if not implicit.worth_reporting(changed, prompt, found.candidate):
+        return
+    signal = ["reverted"] if any(item["reverted"] for item in changed) else ["edited-after-agent"]
+    extra = {"paths": [item["path"] for item in changed][:10],
+             "reverted": [item["path"] for item in changed if item["reverted"]][:10]}
+    capture.correction(events_path, prompt, found, data, settings=settings, gate="implicit-correction",
+                       signal=signal, extra=extra)
 
 
 def pre_tool(data: Dict[str, Any], settings: Dict[str, Dict[str, Any]]) -> str:
@@ -152,9 +172,15 @@ def stop(data: Dict[str, Any], settings: Dict[str, Dict[str, Any]],
          launch: Optional[Callable[[Path], None]] = None) -> str:
     from . import distill  # only Stop needs it, and it pulls in the LLM runner
 
+    from . import implicit
+
     home = config.global_home()
     _clean_sessions(home)
     store = Store(home, "global")
+    try:
+        implicit.scan(home, data, store.events_path, str((settings.get("claude") or {}).get("config_dir") or ""))
+    except Exception as exc:  # noqa: BLE001 - a broken scan must not keep distill from starting
+        print(f"intern: implicit scan failed: {type(exc).__name__}: {exc}"[:300], file=sys.stderr)
     if distill.failed_recently(store, RETRY_AFTER) or not distill.pending(store):
         return ""
     (launch or spawn_distill)(home)
