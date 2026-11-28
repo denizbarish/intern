@@ -11,10 +11,23 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.9"
 dependencies = []
+authors = [{ name = "denizbarish" }]
+keywords = ["coding-agent", "claude-code", "codex", "agents-md", "lessons", "memory", "hooks", "guardrails"]
 classifiers = [
-  "Programming Language :: Python :: 3",
+  "Development Status :: 3 - Alpha",
   "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Software Development",
+  "Topic :: Software Development :: Quality Assurance",
 ]
 
 [project.scripts]
@@ -22,9 +35,13 @@ intern = "intern_agent.entry:main"
 
 [project.urls]
 Homepage = "https://github.com/denizbarish/intern"
+Repository = "https://github.com/denizbarish/intern"
+Issues = "https://github.com/denizbarish/intern/issues"
+Changelog = "https://github.com/denizbarish/intern/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/denizbarish/intern/tree/main/docs"
 
 [tool.setuptools]
-packages = ["intern_agent"]
+packages = ["intern_agent", "intern_agent.adapters"]
 
 [tool.setuptools.dynamic]
 version = { attr = "intern_agent.__version__" }

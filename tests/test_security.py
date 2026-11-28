@@ -35,8 +35,19 @@ class BashOutsideTest(unittest.TestCase):
     """Fail-closed provenance for Bash and the read tools (audit 1 #3, audit 2 #8)."""
 
     def test_local_commands(self) -> None:
-        for command in ("ls -la", "cat a.txt | grep x | sort | uniq -c", "git status && git diff --stat",
-                        "git log --oneline -5", "git branch --list", "git tag -l", "sudo -n rm -rf build",
+        import tempfile
+        from unittest import mock
+
+        folder = tempfile.mkdtemp()
+        fake = Path(folder) / "intern"  # an installed intern on PATH, outside the work tree
+        fake.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake.chmod(0o755)
+        self.addCleanup(lambda: (fake.unlink(), os.rmdir(folder)))
+        patcher = mock.patch.dict(os.environ, {"PATH": folder + os.pathsep + os.environ.get("PATH", "")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # git commands depend on the git config they read: see test_stage4.GitConfigTest
+        for command in ("ls -la", "cat a.txt | grep x | sort | uniq -c", "sudo -n rm -rf build",
                         "cd src; mkdir -p out && cp a b > log.txt 2>&1", "sed -n 1,5p f", "awk '{print $1}' f",
                         "find . -name '*.py'", "LANG=C ls", "LC_ALL=C TZ=UTC sort -n f", "sed -i.bak -n -E 's/a/b/' f",
                         "awk -F: -v n=1 '{print $n}' f", "set -o pipefail; cat x | tail -5",
@@ -436,8 +447,12 @@ class DoctorTest(Stage2Case):
         code, out, _ = self.cli("doctor")
         self.assertEqual(code, 0, out)
         self.assertIn("sandbox is off", out)
+        # Claude Code adds Edit deny paths to the sandbox's deny list itself: the sandbox is covered
         (self.claude / "settings.json").write_text(json.dumps(
             {"permissions": add["permissions"], "sandbox": {"enabled": True}}), encoding="utf-8")
+        code, out, _ = self.cli("doctor")
+        self.assertEqual(code, 0, out)
+        (self.claude / "settings.json").write_text(json.dumps({"sandbox": {"enabled": True}}), encoding="utf-8")
         code, out, _ = self.cli("doctor")
         self.assertEqual(code, 1)
         self.assertIn("sandbox.filesystem.denyWrite lacks", out)

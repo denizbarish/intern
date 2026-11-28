@@ -11,19 +11,32 @@ It finds:
   and that Claude Code marked as a rejection: ``toolUseResult`` is ``"User rejected tool use"``, or the
   same record holds the ``[Request interrupted by user for tool use]`` text block (followed by the user's
   reason, when they gave one). A command's own output cannot pass: Bash errors start with ``Exit code``.
-  Event: ``implicit-correction``, signal ``rejected-tool``, trusted like a verified correction.
-- **The same failing Bash command three times** in the session (``is_error`` results, the command with its
-  whitespace collapsed). Event: ``papercut`` of kind ``repeated-failure``. The command and its error text
-  are the agent's own, so the lesson waits as untrusted for ``intern approve``, as for any papercut the
-  agent writes (spec K7).
+  A "no" to ``ExitPlanMode`` or ``AskUserQuestion`` is a planning answer, not a rejected action, and is
+  not counted. Event: ``implicit-correction``, signal ``rejected-tool``. Only the reason the user typed
+  (``excerpt``) is the user's; ``rejected`` and ``agent_action`` are the agent's text and reach distill
+  inside the untrusted observation tags. A rejection with no typed reason is untrusted. Whether the
+  session read outside content is sticky in ``scan.json``: once a scan saw it, every later rejection of
+  that session counts as outside, and a user message does not reset it.
+- **The same failing Bash command three times** in the session with the same error text (the command
+  and the first lines of the error, whitespace collapsed), found automatically; a success of that
+  command in between starts the count again. Event: ``papercut`` of kind ``repeated-failure``. The
+  command and its error text are the agent's own, so the lesson waits as untrusted for
+  ``intern approve``, as for any papercut the agent writes (spec K7).
 - **Files the agent changed** with Edit, Write, MultiEdit or NotebookEdit: the sha256 before its first
   change in the window (from ``originalFile``; a created file was absent) and the sha256 now, appended to
   ``sessions/<id>.edits.jsonl``. At most ``MAX_FILES`` files of at most ``MAX_HASH_BYTES`` each.
 
-UserPromptSubmit (``changed_files``) compares those files with their sha now. Between Stop and the next
-prompt the agent is not running, so a difference is the user's (or a tool of theirs, such as a formatter).
-A file back at its pre-agent sha is ``reverted``; any other difference counts when the prompt is short or
-looks like a correction. Event: ``implicit-correction``, signal ``reverted`` or ``edited-after-agent``.
+UserPromptSubmit first reads the part of the transcript after the last Stop (``refresh``): a turn the
+user stopped with Esc gets no Stop, and the agent's edits in it must not look like the user's. Then
+``changed_files`` compares the ledger's files with their sha now. A file back at its pre-agent sha is
+``reverted`` and counts when the prompt is short or looks like a correction; any other difference
+(``edited-after-agent``) counts only when the prompt looks like a correction. The event is trusted only
+when the prompt itself is a correction candidate and no background command of the agent may still be
+running: a Bash call with ``run_in_background``, a ``&``, ``nohup``, ``setsid`` or ``disown`` marks the
+session (sticky, in ``scan.json``), because such a process can change files after the turn ends and
+make the agent's own change look like the user's.
+
+Not done: "the user wrote the same request again" is not detected as a signal.
 """
 from __future__ import annotations
 
@@ -49,6 +62,8 @@ EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 REJECTED = ("The user doesn't want to proceed with this tool use", "The tool use was rejected")
 REJECTED_RESULT = "User rejected tool use"
 INTERRUPTED = "[Request interrupted by user for tool use]"
+NOT_REJECTIONS = {"ExitPlanMode", "AskUserQuestion"}  # a "no" there answers a question, it rejects no action
+_BACKGROUND = re.compile(r"(?<![\w-])(?:nohup|setsid|disown)(?![\w-])|(?:^|[^&>|<\d])&(?:\s|$)(?!&)")
 _SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
@@ -164,6 +179,8 @@ class Scan:
         self.rejections: List[Dict[str, Any]] = []
         self.failures: List[Tuple[str, str]] = []  # (command, first error lines)
         self.edits: Dict[str, Dict[str, Any]] = {}  # path -> {"before", "tool"}
+        self.bash: List[Tuple[str, Optional[str]]] = []  # (command, error or None on success), in order
+        self.background = False  # a Bash call started something that may outlive the turn
         self.cwd: Optional[str] = None
 
     def outside(self) -> bool:
@@ -182,6 +199,7 @@ class Scan:
                         call = (str(block.get("name") or "?"), block.get("input"))
                         self.calls[str(block.get("id"))] = call
                         self.order.append(call)
+                        self.background = self.background or launches_background(*call)
             elif record.get("type") == "user":
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -191,13 +209,17 @@ class Scan:
     def _result(self, block: dict, record: dict) -> None:
         name, tool_input = self.calls.get(str(block.get("tool_use_id")), ("?", None))
         if is_rejection(block, record):
-            self.rejections.append({"tool": name, "input": tool_input, "reason": _reason(record)})
+            if name not in NOT_REJECTIONS:
+                self.rejections.append({"tool": name, "input": tool_input, "reason": _reason(record)})
             return
         if block.get("is_error") is True:
             if name == "Bash" and isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
                 lines = _result_text(block).strip().splitlines()
                 self.failures.append((_norm_command(tool_input["command"]), "\n".join(lines[:4])))
+                self.bash.append(self.failures[-1])
             return
+        if name == "Bash" and isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
+            self.bash.append((_norm_command(tool_input["command"]), None))
         result = record.get("toolUseResult")
         if name not in EDIT_TOOLS or not isinstance(result, dict):
             return
@@ -213,47 +235,102 @@ class Scan:
         self.edits[target] = {"before": before, "tool": name}
 
 
+def launches_background(name: str, tool_input: Any) -> bool:
+    if name != "Bash" or not isinstance(tool_input, dict):
+        return False
+    return tool_input.get("run_in_background") is True or bool(_BACKGROUND.search(str(tool_input.get("command") or "")))
+
+
+def _command_key(command: str) -> str:
+    return hashlib.sha1(command.encode("utf-8")).hexdigest()[:16]
+
+
+def _count_failures(state: Dict[str, Any], found: Scan) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Tuple[str, str]]]:
+    """Per command: how many times in a row it failed with the same error. A success of the command, or a
+    different error, starts again. Counts from older versions (a bare number) start again too.
+    Also returns the commands whose count reached ``REPEATS`` in this window, with their error."""
+    old = state.get("failures") if isinstance(state.get("failures"), dict) else {}
+    failures = {k: v for k, v in old.items() if isinstance(v, dict)}
+    crossed: Dict[str, Tuple[str, str]] = {}
+    for command, error in found.bash:
+        key = _command_key(command)
+        if error is None:
+            failures.pop(key, None)
+            continue
+        error_key = hashlib.sha1(" ".join(error.split()).encode("utf-8")).hexdigest()[:16]
+        entry = failures.get(key)
+        if entry is None or entry.get("error") != error_key:
+            entry = {"count": 0, "error": error_key}
+        entry["count"] = int(entry.get("count") or 0) + 1
+        failures[key] = entry
+        if entry["count"] == REPEATS:
+            crossed[key] = (command, error)
+    return failures, crossed
+
+
 # ---- Stop -------------------------------------------------------------------------------------------
+def _source(data: Dict[str, Any], declared_config_dir: str) -> Optional[Path]:
+    return transcript.session_transcript(data.get("transcript_path"), data.get("session_id"), data.get("cwd"),
+                                         declared_config_dir)
+
+
+def _state(state_path: Path, source: Path) -> Dict[str, Any]:
+    state = read_json(state_path, {})
+    return state if isinstance(state, dict) and state.get("transcript") == str(source) else {"transcript": str(source)}
+
+
+def _write_edits(ledger: Optional[Path], edits: Dict[str, Dict[str, Any]]) -> int:
+    written = 0
+    for target, info in list(edits.items())[-MAX_FILES:]:
+        after = file_sha(target)
+        if after is None or ledger is None:
+            continue
+        append_line(ledger, {"path": target, "before": info["before"], "after": after, "tool": info["tool"],
+                             "ts": _now()})
+        written += 1
+    return written
+
+
 def scan(home: Path, data: Dict[str, Any], events_path: Path, declared_config_dir: str = "") -> Dict[str, int]:
     """Read the new part of this session's transcript; write events and the edits ledger.
     Returns counts for tests and logs. Does nothing when the transcript is not the session's own."""
     session = data.get("session_id")
-    source = transcript.session_transcript(data.get("transcript_path"), session, data.get("cwd"), declared_config_dir)
+    source = _source(data, declared_config_dir)
     state_path = session_file(home, session, "scan.json")
     if source is None or state_path is None:
         return {}
-    state = read_json(state_path, {})
-    state = state if isinstance(state, dict) and state.get("transcript") == str(source) else {"transcript": str(source)}
+    state = _state(state_path, source)
     try:
         records, end = window(source, int(state.get("offset") or 0))
     except (OSError, ValueError):
         return {}
     found = Scan().read(records)
     counts = {"rejections": 0, "repeated": 0, "edits": 0}
-    outside: Optional[bool] = None
+    # sticky for the session: outside content read in an earlier window still colours this one
+    outside = bool(state.get("outside")) or found.outside()
+    background = bool(state.get("background")) or found.background
     project = _project(data.get("cwd"))
     for item in found.rejections:
-        outside = found.outside() if outside is None else outside
         described = transcript._describe(item["tool"], item["input"])
         paths = [str(item["input"].get(k)) for k in transcript._PATH_KEYS
                  if isinstance(item["input"], dict) and item["input"].get(k)]
+        provenance: Dict[str, Any] = {"source": "rejection", "verified": bool(item["reason"].strip()),
+                                      "checked": True, "outside": outside}
+        if not item["reason"].strip():
+            provenance["untrusted"] = "rejected with no reason typed: only the agent's text is left"
         events.append(events_path, "implicit-correction", signal=["rejected-tool"], session=session,
                       project=project, tool=item["tool"], paths=paths, excerpt=item["reason"],
-                      rejected=described, agent_action=f"rejected tool call: {described}",
-                      provenance={"source": "rejection", "verified": True, "checked": True, "outside": outside})
+                      rejected=described, agent_action=f"rejected tool call: {described}", provenance=provenance)
         counts["rejections"] += 1
-    failures = state.get("failures") if isinstance(state.get("failures"), dict) else {}
+    failures, crossed = _count_failures(state, found)
     reported = set(state.get("reported") or [])
-    for command, error in found.failures:
-        key = hashlib.sha1(command.encode("utf-8")).hexdigest()[:16]
-        failures[key] = int(failures.get(key) or 0) + 1
-        if failures[key] >= REPEATS and key not in reported:
-            outside = found.outside() if outside is None else outside
+    for key, (command, error) in crossed.items():
+        if key not in reported:
             reported.add(key)
             events.append(events_path, "papercut", session=session, project=project, tool="Bash",
                           target=command[:200], kind="repeated-failure", tried=command,
-                          happened=f"failed {failures[key]} times: {error}",
-                          agent_action=f"tools: Bash {command[:200]} (failed {failures[key]} times)",
+                          happened=f"failed {REPEATS} times: {error}",
+                          agent_action=f"tools: Bash {command[:200]} (failed {REPEATS} times)",
                           provenance={"source": "transcript", "checked": True, "outside": outside, "agent": True})
             counts["repeated"] += 1
     if len(failures) > MAX_FAILURE_KEYS:
@@ -261,16 +338,42 @@ def scan(home: Path, data: Dict[str, Any], events_path: Path, declared_config_di
     ledger = session_file(home, session, "edits.jsonl")
     if ledger is not None:
         _rebase(ledger, set(found.edits))
-    for target, info in list(found.edits.items())[-MAX_FILES:]:
-        after = file_sha(target)
-        if after is None or ledger is None:
-            continue
-        append_line(ledger, {"path": target, "before": info["before"], "after": after, "tool": info["tool"],
-                             "ts": _now()})
-        counts["edits"] += 1
-    state.update(offset=end, failures=failures, reported=sorted(reported)[-MAX_FAILURE_KEYS:])
+    counts["edits"] = _write_edits(ledger, found.edits)
+    state.update(offset=end, failures=failures, reported=sorted(reported)[-MAX_FAILURE_KEYS:], outside=outside,
+                 background=background)
     write_json(state_path, state)
     return counts
+
+
+def refresh(home: Path, data: Dict[str, Any], declared_config_dir: str = "") -> Dict[str, Any]:
+    """At UserPromptSubmit, before ``changed_files``: the agent's edits written after the last Stop (a
+    turn stopped with Esc runs no Stop) go into the ledger as the agent's, so they are not taken for the
+    user's. The scan offset is left alone: the next Stop still reads that part for rejections.
+    Returns ``{"background": bool, "read": bool}``; ``read`` is False when the transcript could not be
+    checked, and then the caller trusts no file change."""
+    session = data.get("session_id")
+    source = _source(data, declared_config_dir)
+    state_path = session_file(home, session, "scan.json")
+    if source is None or state_path is None:
+        return {"background": False, "read": False}
+    state = _state(state_path, source)
+    # from where the last Stop or the last refresh stopped: an edit is recorded once, so a later change
+    # of the same file by the user is not absorbed as the agent's
+    start = max(int(state.get("offset") or 0), int(state.get("refreshed") or 0))
+    try:
+        records, end = window(source, start)
+    except (OSError, ValueError):
+        return {"background": bool(state.get("background")), "read": False}
+    found = Scan().read(records)
+    ledger = session_file(home, session, "edits.jsonl")
+    if ledger is not None and found.edits:
+        known = _latest(ledger)
+        _write_edits(ledger, {path: info for path, info in found.edits.items()
+                              if file_sha(path) != (known.get(path) or {}).get("after")})
+    background = bool(state.get("background")) or found.background
+    state.update(refreshed=end, background=background)
+    write_json(state_path, state)
+    return {"background": background, "read": True}
 
 
 def _project(cwd: Any) -> Optional[str]:
@@ -322,6 +425,7 @@ def changed_files(home: Path, session_id: Any) -> List[Dict[str, Any]]:
 
 
 def worth_reporting(changed: List[Dict[str, Any]], prompt: str, looks_like_correction: bool) -> bool:
+    """A revert counts with a short or correcting prompt; any other change only with a correcting one."""
     if any(item["reverted"] for item in changed):
-        return True
-    return bool(changed) and (looks_like_correction or len(prompt.strip()) <= SHORT_PROMPT)
+        return looks_like_correction or len(prompt.strip()) <= SHORT_PROMPT
+    return bool(changed) and looks_like_correction

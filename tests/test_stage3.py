@@ -197,7 +197,10 @@ class RevertTest(Stage3Case):
                     "of them, and keep it short and in the README under the usage section, after the install part.")
         self.assertEqual(self.gate("implicit-correction"), [])
         target.write_text("d\n", encoding="utf-8")
-        self.prompt("hmm")
+        self.prompt("hmm")  # short, but not a correction: an edit (not a revert) needs a correcting prompt
+        self.assertEqual(self.gate("implicit-correction"), [])
+        target.write_text("e\n", encoding="utf-8")
+        self.prompt("no, that is wrong")
         [event] = self.gate("implicit-correction")
         self.assertEqual(event["signal"], ["edited-after-agent"])
 
@@ -384,10 +387,10 @@ class EvalTest(Stage3Case):
 
     def test_budget_stops_the_run(self) -> None:
         os.environ["FAKE_EVAL_COST"] = "0.4"
-        code, out, _ = self.run_cli("eval", "L-e0e0e0", "--yes", "--json", "--budget-usd", "1")
+        code, out, _ = self.run_cli("eval", "L-e0e0e0", "--yes", "--json", "--budget-usd", "1.3")
         data = json.loads(out)
         self.assertEqual(code, 0)
-        self.assertEqual(data["run"], 1)  # 3 calls cost 1.2; the next call would pass the budget
+        self.assertEqual(data["run"], 1)  # 3 calls cost 1.2; a 4th (estimated at 0.4) would pass 1.3
         self.assertIn("budget", data["stopped"])
         self.assertEqual(len(self.calls()), 3)
 

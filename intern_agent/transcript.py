@@ -46,7 +46,15 @@ SYSTEM_BIN = ("/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin")
 WRAPPERS = {"sudo", "time", "nice"}
 # git: only read-only subcommands that run no hooks, filters or configured programs. commit, merge,
 # rebase, checkout, switch, pull, am and push run hooks; add and restore run clean/smudge filters.
+# Even these read the repository's config, which can name programs (diff.external, a textconv driver,
+# core.pager, core.fsmonitor, core.hooksPath, filters, gpg): they count as local only while no config
+# git reads (the repository's, the worktree's, the user's) sets any of those or includes another file,
+# and diff, log and show also need --no-ext-diff. A config that cannot be read counts as outside.
 GIT_LOCAL = {"status", "diff", "log", "show", "rev-parse", "ls-files", "blame"}
+GIT_NO_EXT_DIFF = {"diff", "log", "show"}
+_GIT_ENV = ("GIT_DIR", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT",
+            "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS")
+_GIT_CONFIG_CACHE: dict = {}  # path -> (mtime_ns, size, clean)
 GIT_LISTS = {"branch": {"--list", "-l", "-a", "-r", "-v", "-vv", "--all", "--remotes", "--show-current"},
              "tag": {"--list", "-l"}}  # local only when every argument is one of these
 _GIT_RUNS = re.compile(r"^--(?:ext-diff|textconv)\b")
@@ -256,18 +264,108 @@ def _awk_options_local(args: List[str]) -> bool:
     return True
 
 
-def _git_local(args: List[str]) -> bool:
+def _config_clean(text: str) -> bool:
+    """No key in this git config names a program, and it includes no other file."""
+    section, sub = "", False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("["):
+            close = line.find("]")
+            if close < 0:
+                return False
+            header = line[1:close].strip()
+            name = header.split(None, 1)[0].split(".", 1)
+            section, sub = name[0].lower(), " " in header or len(name) > 1
+            line = line[close + 1:].strip()
+            if not line or line[0] in "#;":
+                continue
+        key = line.split("=", 1)[0].strip().lower()
+        if section in ("include", "includeif", "pager", "filter", "gpg"):
+            return False
+        if section == "core" and key in ("pager", "fsmonitor", "hookspath"):
+            return False
+        if section == "diff" and (key == "external" or (sub and key in ("textconv", "command"))):
+            return False
+        if section == "log" and key == "showsignature":
+            return False
+    return True
+
+
+def _clean_file(path: Path) -> bool:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    cached = _GIT_CONFIG_CACHE.get(str(path))
+    if cached and cached[:2] == (info.st_mtime_ns, info.st_size):
+        return cached[2]
+    try:
+        clean = info.st_size <= 1024 * 1024 and _config_clean(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        clean = False
+    _GIT_CONFIG_CACHE[str(path)] = (info.st_mtime_ns, info.st_size, clean)
+    return clean
+
+
+def git_configs(cwd: Optional[str]) -> Optional[List[Path]]:
+    """The config files git reads for a command run in ``cwd`` (system config aside), None when the
+    repository layout cannot be followed."""
+    home = Path.home()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    files = [home / ".gitconfig", (Path(xdg) if xdg else home / ".config") / "git" / "config"]
+    folder = Path(os.path.realpath(cwd or os.getcwd()))
+    for parent in (folder, *folder.parents):
+        marker = parent / ".git"
+        if marker.is_dir():
+            return files + [marker / "config", marker / "config.worktree"]
+        if marker.is_file():
+            try:
+                line = marker.read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
+            if not line.startswith("gitdir:"):
+                return None
+            gitdir = Path(line[len("gitdir:"):].strip())
+            gitdir = gitdir if gitdir.is_absolute() else parent / gitdir
+            common = gitdir
+            try:
+                pointer = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+                common = Path(pointer) if Path(pointer).is_absolute() else gitdir / pointer
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return None
+            return files + [common / "config", gitdir / "config.worktree"]
+    return files
+
+
+def _git_config_clean(cwd: Optional[str]) -> bool:
+    if any(name in os.environ for name in _GIT_ENV):
+        return False
+    configs = git_configs(cwd)
+    return configs is not None and all(_clean_file(path) for path in configs)
+
+
+def _git_local(args: List[str], cwd: Optional[str] = None) -> bool:
     if not args or args[0].startswith("-"):
         return not args  # global options (-c, -C, --config-env, --exec-path, ...) can run anything
     sub, rest = args[0], args[1:]
     if sub in GIT_LISTS:
-        return all(arg in GIT_LISTS[sub] for arg in rest)
+        return all(arg in GIT_LISTS[sub] for arg in rest) and _git_config_clean(cwd)
     if sub not in GIT_LOCAL:
         return False
-    return not any(_GIT_RUNS.match(arg) for arg in rest)
+    if any(_GIT_RUNS.match(arg) for arg in rest):
+        return False
+    if sub in GIT_NO_EXT_DIFF and "--no-ext-diff" not in rest:
+        return False
+    return _git_config_clean(cwd)
 
 
-def _local_argv(argv: List[str]) -> bool:
+def _local_argv(argv: List[str], cwd: Optional[str] = None) -> bool:
     words = list(argv)
     while words and _ASSIGNMENT.match(words[0]):
         if not _SAFE_ASSIGN.match(words[0]):
@@ -280,16 +378,21 @@ def _local_argv(argv: List[str]) -> bool:
     if not words:
         return True  # only (safe) assignments
     name, args = words[0], words[1:]
+    if name in ("export", "set"):
+        # export PATH=/tmp/x (or any name off the safe list) changes what every later command runs
+        return all(not _ASSIGNMENT.match(arg) or bool(_SAFE_ASSIGN.match(arg)) for arg in args)
     if name in BUILTINS:
         return True
     if name == "intern":
-        return True  # intern's own commands read only intern's files
+        # intern's own commands read only intern's files, if this is intern: the one on PATH, not a file
+        # inside the work tree the agent could have written
+        return _real_intern(cwd)
     if name not in LOCAL_COMMANDS and name != "git":
         return False
     if not _system_program(name):
         return False
     if name == "git":
-        return _git_local(args)
+        return _git_local(args, cwd)
     if name == "find":
         return not _FIND_RUNS & set(args)
     if name == "awk":
@@ -303,6 +406,17 @@ def _local_argv(argv: List[str]) -> bool:
     if name == "sort":
         return not any(_SORT_RUNS.match(arg) for arg in args)
     return True
+
+
+def _real_intern(cwd: Optional[str]) -> bool:
+    import shutil
+
+    found = shutil.which("intern")
+    if not found:
+        return False
+    real = os.path.realpath(found)
+    base = os.path.realpath(cwd or os.getcwd())
+    return not (real == base or real.startswith(base.rstrip("/") + "/"))
 
 
 def _foreign_path(value: str, cwd: Optional[str]) -> bool:
@@ -340,7 +454,10 @@ def is_outside(name: str, tool_input: Any, cwd: Optional[str] = None) -> bool:
     segments = _segments(command)
     if segments is None:
         return True
-    return not all(_local_argv(argv) for argv in segments)
+    words = {os.path.basename(word) for argv in segments for word in argv}
+    if "git" in words and ({"cd", "pushd", "popd"} & {argv[0] for argv in segments if argv}):
+        return True  # git would read another repository's config than the one checked
+    return not all(_local_argv(argv, cwd) for argv in segments)
 
 
 def _describe(name: str, tool_input: Any) -> str:

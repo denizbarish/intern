@@ -140,8 +140,8 @@ def untrusted(event: Dict[str, Any]) -> bool:
     content is untrusted.
     """
     provenance = event.get("provenance") if isinstance(event.get("provenance"), dict) else {}
-    if provenance.get("outside"):
-        return True
+    if provenance.get("outside") or provenance.get("untrusted"):
+        return True  # "untrusted": the capture already knew why (a file change, a rejection with no reason)
     if event.get("gate") in PROMPT_GATES:
         # a rejection is verified when the Stop hook read it from the session's own transcript; a file
         # change carries the prompt that followed it, checked like a correction
@@ -331,7 +331,7 @@ class Distiller:
             data = {key: event[key] for key in ("gate", "project", "excerpt", "tool", "paths",
                                                 "signal", "target", "kind", "tried", "expected", "happened",
                                                 "fix", "workaround", "note", "title", "context", "did", "instead",
-                                                "why", "do", "dont", "rejected", "reverted", "reviewer", "file",
+                                                "why", "do", "dont", "reverted", "reviewer", "file",
                                                 "line", "severity", "finding") if event.get(key)}
             if index is not None:
                 query = " ".join(str(v) for v in data.values())
@@ -341,8 +341,12 @@ class Distiller:
             # "<" escaped as \u003c: the data can never close or forge an event tag.
             body = json.dumps(data, ensure_ascii=False, indent=1).replace("<", "\\u003c")
             block = f'<event-{nonce} ref="c{number}">\n{body}\n</event-{nonce}>'
-            if event.get("agent_action"):
-                action = json.dumps(str(event["agent_action"]), ensure_ascii=False).replace("<", "\\u003c")
+            # The agent's own text (what it did, the call the user rejected) is an observation, never the
+            # user's words: it goes only inside the untrusted agent tags.
+            observed = {key: str(event[key]) for key in ("agent_action", "rejected") if event.get(key)}
+            if observed:
+                value = observed["agent_action"] if list(observed) == ["agent_action"] else observed
+                action = json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
                 block += f'\n<agent-{nonce} ref="c{number}">\n{action}\n</agent-{nonce}>'
             blocks.append(block)
         return _fill(PROMPT_PATH.read_text(encoding="utf-8"),

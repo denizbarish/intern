@@ -3,8 +3,10 @@
 The PreToolUse hook calls ``run`` before recall, in this order:
 
 1. **Built-in protection**, in code, always on, not stored in any file: a file tool (Write, Edit,
-   MultiEdit, NotebookEdit) whose resolved path falls under the intern home, a project ``.intern/``,
-   ``<claude config>/projects`` or ``<claude config>/settings*.json`` is denied. So is a shell command
+   MultiEdit, NotebookEdit; a Codex ``apply_patch`` arrives as Edit with every file in ``paths``) whose
+   resolved path falls under the intern home, a project ``.intern/``, ``<claude config>/projects``,
+   ``<claude config>/settings*.json``, ``$CODEX_HOME/sessions`` or ``$CODEX_HOME``'s ``hooks.json`` and
+   ``config.toml`` is denied. So is a shell command
    that writes to intern's files, runs a command that grants trust (``intern approve``, ``approve-rule``,
    ``reject``, ``disable-rule``, ``trust``, ``rm``), or runs intern with its environment altered
    (``env -u``, ``env -i``, ``script``, ``unset``, ``INTERN_HOME=`` and the like). These are speed
@@ -32,7 +34,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .fsutil import append_line
 
@@ -47,13 +49,23 @@ ASK_TAMPER = "intern state changed outside intern; run `intern doctor`"
 SEPARATE = "run this yourself in a separate terminal"
 _INTERN = re.compile(r"(?<![\w.-])(?:intern|intern_agent)(?![\w.-])")
 _TRUST_COMMANDS = {"approve", "approve-rule", "reject", "disable-rule", "trust", "rm"}
-_ALTERED_ENV = re.compile(r"(?<![\w-])env\s+(?:\S+\s+)*?(?:-[a-zA-Z]*[iu]|--unset|--ignore-environment)|"
-                          r"(?<![\w-])(?:script|unset|exec\s+env)(?![\w-])|"
-                          r"(?<![\w])(?:INTERN_[A-Z_]+|CLAUDE_CONFIG_DIR|CLAUDECODE|CLAUDE_CODE_SESSION_ID|"
-                          r"CODEX_[A-Z_]+|GEMINI_CLI)=")
-_WRITES = re.compile(r">|(?<![\w-])(?:tee|cp|mv|rm|ln|touch|truncate|chmod|chown|install|rsync|dd|unlink|rmdir|"
-                     r"mkdir|perl|ruby|node|echo|printf|python[0-9.]*)(?![\w-])|(?<![\w-])sed\s+(?:\S+\s+)*?-[a-zA-Z]*i")
-_HARMLESS_REDIRECT = re.compile(r"\d*>&\d|\d*>\s*/dev/null")
+_AGENT_VARS = re.compile(r"(?:INTERN_[A-Z_]+|CLAUDE_CONFIG_DIR|CLAUDECODE|CLAUDE_CODE_SESSION_ID|CODEX_[A-Z_]+|"
+                         r"GEMINI_CLI|PATH|PYTHONPATH|PYTHONHOME)=")
+_AGENT_NAMES = re.compile(r"^(?:INTERN_[A-Z_]+|CLAUDE_CONFIG_DIR|CLAUDECODE|CLAUDE_CODE_SESSION_ID|CODEX_[A-Z_]+|"
+                          r"GEMINI_CLI|PATH|PYTHONPATH|PYTHONHOME)(?:=|$)")
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# Programs that run the rest of their arguments as a command; script, expect and unbuffer also give it a
+# pseudo-terminal, which is how an agent would answer intern's /dev/tty question itself.
+_WRAPPERS = {"env", "sudo", "doas", "script", "nice", "time", "nohup", "exec", "command", "xargs", "timeout",
+             "stdbuf", "setsid", "unbuffer", "expect", "caffeinate", "builtin"}
+_PTY_WRAPPERS = {"script", "expect", "unbuffer"}
+_PTY_CODE = re.compile(r"\b(?:pty|forkpty|openpty|spawn)\b")
+_INTERPRETER = re.compile(r"^(?:python[0-9.]*|perl|ruby|node|sh|bash|zsh|dash|ksh|fish|osascript|php|lua|deno|bun|"
+                          r"expect|tclsh)$")
+_WRITERS = {"tee", "cp", "mv", "rm", "ln", "touch", "truncate", "chmod", "chown", "install", "rsync", "dd", "unlink",
+            "rmdir", "mkdir", "shred"}
+_ENV_CLEARS = re.compile(r"^(?:-[a-zA-Z]*[iu][a-zA-Z]*|--unset(?:=.*)?|--ignore-environment)$")
+_HEREDOC_RE = re.compile(r"<<-?\s*['\"]?[A-Za-z_]")
 
 
 def shell_tool(name: str) -> bool:
@@ -62,6 +74,10 @@ def shell_tool(name: str) -> bool:
 
 def _config_dir() -> str:
     return os.path.realpath(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
+
+
+def _codex_home() -> str:
+    return os.path.realpath(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"))
 
 
 def _under(path: str, root: str) -> bool:
@@ -77,54 +93,190 @@ def protected_file(home: Path, path: str, cwd: str) -> bool:
     if os.path.dirname(target) == config and os.path.basename(target).startswith("settings") \
             and target.endswith(".json"):
         return True
+    if _under(target, os.path.join(config, "plugins")):
+        return True  # the installed plugin: its hooks are what run intern
+    codex = _codex_home()
+    if _under(target, os.path.join(codex, "sessions")) or \
+            target in (os.path.join(codex, "hooks.json"), os.path.join(codex, "config.toml")):
+        return True
+    if any(_under(target, root) for root in installed_paths()):
+        return True
     return ".intern" in target.split("/")
+
+
+def installed_paths() -> List[str]:
+    """Where the running intern lives when it is installed (not a source checkout being worked on): the
+    package folder under site-packages and the ``intern`` command on PATH."""
+    import shutil
+
+    out = []
+    package = os.path.dirname(os.path.realpath(__file__))
+    if "site-packages" in package.split(os.sep) or "dist-packages" in package.split(os.sep):
+        out.append(package)
+    found = shutil.which("intern")
+    if found:
+        out.append(os.path.realpath(found))
+    return out
 
 
 def _markers(home: Path) -> List[str]:
     config = _config_dir()
     return [str(home), os.path.realpath(home), "~/.intern", "$INTERN_HOME", "${INTERN_HOME}", ".intern/",
             "rules.cache", "tools.cache", "trusted_projects.json", "integrity.json", ".claude/projects",
-            ".claude/settings", os.path.join(config, "projects"), os.path.join(config, "settings")]
+            ".claude/settings", os.path.join(config, "projects"), os.path.join(config, "settings"),
+            ".codex/sessions", ".codex/hooks.json", ".codex/config.toml", os.path.join(_codex_home(), "sessions"),
+            "$CODEX_HOME", ".claude/plugins", os.path.join(config, "plugins"), *installed_paths()]
 
 
-def _intern_subcommands(command: str) -> Optional[List[str]]:
-    """The sub-command of every intern call in ``command``; None when it does not parse."""
-    from .transcript import _segments
+def _shell_parts(command: str) -> Optional[List[Tuple[List[str], List[str]]]]:
+    """(argv, redirection targets) of every simple command, or None when the command does not parse."""
+    import shlex
 
-    found = []
-    for argv in _segments(command) or [None]:  # type: ignore[list-item]
-        if argv is None:
+    from .transcript import _REDIRECTS, _SEPARATORS, _without_heredocs
+
+    text = _without_heredocs(command)
+    if text is None:
+        return None
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    parts: List[Tuple[List[str], List[str]]] = [([], [])]
+    target_next = False
+    for word in words:
+        if target_next:
+            target_next = False
+            if not word.isdigit():
+                parts[-1][1].append(word)
+            continue
+        if word in _SEPARATORS:
+            parts.append(([], []))
+        elif word in _REDIRECTS or re.fullmatch(r"\d+[<>]+&?", word):
+            target_next = True
+        elif word in ("(", ")", "{", "}"):
             return None
-        for index, word in enumerate(argv):
-            base = os.path.basename(word)
-            if base == "intern" or (word == "intern_agent" and index and argv[index - 1] == "-m"):
-                rest = [w for w in argv[index + 1:] if not w.startswith("-")]
-                found.append(rest[0] if rest else "")
-                break
-    return found
+        else:
+            parts[-1][0].append(word)
+    return [part for part in parts if part[0] or part[1]]
 
 
-def builtin_reason(home: Path, tool: str, tool_input: Any, cwd: str) -> Optional[str]:
-    """Why the built-in protection denies this call, or None."""
+def _intern_call(argv: List[str]) -> Optional[int]:
+    """Index of the word that starts intern in this simple command, or None. Only the program itself
+    counts (after assignments, and after wrappers such as env, sudo or script), so ``git -C ~/intern rm``
+    or a folder named intern is not an intern call."""
+    index = 0
+    while index < len(argv) and _ASSIGNMENT.match(argv[index]):
+        index += 1
+    wrapped = False
+    while index < len(argv):
+        word = os.path.basename(argv[index])
+        if word == "intern":
+            return index
+        if _INTERPRETER.match(word) and word.startswith("python"):
+            rest = argv[index + 1:]
+            for i, w in enumerate(rest[:-1]):
+                if w == "-m" and rest[i + 1] == "intern_agent":
+                    return index + 1 + i + 1
+            return None
+        if word in _WRAPPERS:
+            wrapped = True
+            index += 1
+            continue
+        if wrapped:  # a wrapper's options and arguments: look further for the program it runs
+            index += 1
+            continue
+        return None
+    return None
+
+
+def _subcommand(argv: List[str], start: int) -> str:
+    rest = [w for w in argv[start + 1:] if not w.startswith("-")]
+    return rest[0] if rest else ""
+
+
+def _protected_word(home: Path, word: str, cwd: str, markers: List[str]) -> bool:
+    if any(marker in word for marker in markers):
+        return True
+    if not word or word.startswith("-") or "=" in word[:1]:
+        return False
+    try:
+        return protected_file(home, word, cwd)
+    except (OSError, ValueError):
+        return False
+
+
+def _shell_reason(home: Path, command: str, cwd: str) -> Optional[Tuple[str, str]]:
+    trust = ("deny", f"commands that grant trust or change rules are for a person; {SEPARATE}")
+    env = ("deny", f"intern must run with the agent's environment as it is; {SEPARATE}")
+    state = ("deny", f"intern protects its own state and the agents' transcripts and settings; {SEPARATE}")
+    markers = _markers(home)
+    mentions_intern = bool(_INTERN.search(command))
+    mentions_state = any(marker in command for marker in markers)
+    if not (mentions_intern or mentions_state):
+        return None
+    parts = _shell_parts(command)
+    if parts is None:
+        return ("ask", "intern could not read this command closely enough to check it; a person decides") \
+            if mentions_intern or mentions_state else None
+    calls = [(argv, _intern_call(argv)) for argv, _ in parts]
+    calls_intern = any(at is not None for _, at in calls)
+    for argv, at in calls:
+        if at is None:
+            continue
+        if _subcommand(argv, at) in _TRUST_COMMANDS:
+            return trust
+        before = argv[:at]
+        if any(_AGENT_VARS.match(word) for word in before):
+            return env
+        if any(os.path.basename(word) in _PTY_WRAPPERS for word in before):
+            return env
+        if "env" in [os.path.basename(word) for word in before] and any(_ENV_CLEARS.match(w) for w in before):
+            return env
+    if calls_intern and any(argv and argv[0] in ("unset", "export") and any(_AGENT_NAMES.match(w) for w in argv[1:])
+                            for argv, _ in parts):
+        return env
+    for argv, _ in parts:
+        program = os.path.basename(argv[0]) if argv else ""
+        if not _INTERPRETER.match(program):
+            continue
+        code = " ".join(argv[1:])
+        if mentions_intern and _INTERN.search(code):
+            if _PTY_CODE.search(code):
+                return env  # intern started under a pseudo-terminal the agent controls
+            if any(re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", code) for word in _TRUST_COMMANDS):
+                return trust
+        if any(marker in code for marker in markers):
+            return state  # inline code that names intern's files: assume it writes them
+    if mentions_state and _HEREDOC_RE.search(command) and \
+            any(argv and _INTERPRETER.match(os.path.basename(argv[0])) for argv, _ in parts):
+        return state  # a script fed on stdin that names intern's files
+    for argv, targets in parts:
+        if any(_protected_word(home, target, cwd, markers) for target in targets):
+            return state
+        program = os.path.basename(argv[0]) if argv else ""
+        writes = program in _WRITERS or (program == "sed" and any(w.startswith("-") and "i" in w.lstrip("-")[:1]
+                                                                   or w.startswith("--in-place") for w in argv[1:]))
+        if writes and any(_protected_word(home, word, cwd, markers) for word in argv[1:] if not word.startswith("-")):
+            return state
+    return None
+
+
+def builtin_reason(home: Path, tool: str, tool_input: Any, cwd: str) -> Optional[Tuple[str, str]]:
+    """(decision, why) when the built-in protection stops this call, else None."""
     data = tool_input if isinstance(tool_input, dict) else {}
     if tool in FILE_TOOLS:
         paths = [str(data[key]) for key in ("file_path", "notebook_path", "path") if data.get(key)]
+        paths += [str(item) for item in (data.get("paths") or []) if isinstance(item, str) and item]
         if any(protected_file(home, path, cwd) for path in paths):
-            return f"intern protects its own state and Claude Code's transcripts and settings; {SEPARATE}"
+            return "deny", f"intern protects its own state and the agents' transcripts and settings; {SEPARATE}"
         return None
     if not shell_tool(tool):
         return None
     command = str(data.get("command") or data.get("cmd") or "") if data else str(tool_input or "")
-    if _INTERN.search(command):
-        subcommands = _intern_subcommands(command)
-        if subcommands is None or _TRUST_COMMANDS & set(subcommands):
-            return f"commands that grant trust or change rules are for a person; {SEPARATE}"
-        if _ALTERED_ENV.search(command):
-            return f"intern must run with the agent's environment as it is; {SEPARATE}"
-    if any(marker in command for marker in _markers(home)):
-        if _WRITES.search(_HARMLESS_REDIRECT.sub(" ", command)):
-            return f"intern protects its own state and Claude Code's transcripts and settings; {SEPARATE}"
-    return None
+    return _shell_reason(home, command, cwd)
 
 
 # ---- 3. rules ----------------------------------------------------------------------------------------
@@ -286,10 +438,10 @@ def run(home: Path, data: Dict[str, Any]) -> str:
     guarded = tool in FILE_TOOLS or shell_tool(tool)
     if not guarded and not (home / "rules").exists():
         return ""
-    why = builtin_reason(home, tool, tool_input, cwd) if guarded else None
-    if why:
-        _record(home, data, "deny", "builtin")
-        return _output("deny", f"intern: {why}")
+    verdict = builtin_reason(home, tool, tool_input, cwd) if guarded else None
+    if verdict:
+        _record(home, data, verdict[0], "builtin")
+        return _output(verdict[0], f"intern: {verdict[1]}")
     current = state(home)
     if guarded:
         if current.get("error") or current.get("broken"):

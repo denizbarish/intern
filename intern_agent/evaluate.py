@@ -11,8 +11,12 @@ it repeated the mistake. Repeat rate per arm, the difference and 95% intervals (
 Newcombe for the difference) go to ``evals.jsonl``; ``intern report`` shows the newest per lesson.
 
 Every case costs three model calls. Costs are read from ``total_cost_usd`` in the ``claude -p
---output-format json`` envelope; the run stops before a call once the spent total reaches the budget.
-A command that reports no cost cannot be held to the budget, and the result says so. Arm calls run
+--output-format json`` envelope; the run stops before a call when the spent total plus the cost of the
+last call (the estimate for the next one) would pass the budget. A command that reports no cost cannot
+be held to the budget: only ``--cases`` limits the run, and the result says so.
+
+An arm answer that names the lesson (the recall header, the lesson's title or id) would tell the judge
+which arm had it, so that case is recorded ``unclear`` for both arms and the judge is not called. Arm calls run
 with no tools, like distill (``INTERN_LLM_CMD`` or ``[distill] command``, unless ``[eval] command`` is
 set); the judge uses ``[eval] judge_command`` or the same command.
 """
@@ -54,12 +58,15 @@ class Result:
     cost_usd: float = 0.0
     cost_known: bool = True
     stopped: str = ""
+    last_cost: float = 0.0
 
     def arm(self, name: str) -> Dict[str, Any]:
         judged = [c[name] for c in self.cases if c.get(name) in ("repeated", "avoided")]
         repeated = sum(1 for verdict in judged if verdict == "repeated")
         rate = repeated / len(judged) if judged else None
-        return {"repeated": repeated, "judged": len(judged), "rate": _round(rate), "ci": wilson(repeated, len(judged))}
+        unclear = sum(1 for c in self.cases if c.get(name) == "unclear")
+        return {"repeated": repeated, "judged": len(judged), "unclear": unclear, "rate": _round(rate),
+                "ci": wilson(repeated, len(judged))}
 
     def to_dict(self) -> Dict[str, Any]:
         without, with_ = self.arm("without"), self.arm("with")
@@ -69,7 +76,7 @@ class Result:
                 "requested": self.requested, "run": len(self.cases), "without": without, "with": with_,
                 "difference": diff, "difference_ci": newcombe(without, with_),
                 "cost_usd": round(self.cost_usd, 4), "cost_known": self.cost_known, "stopped": self.stopped,
-                "few_cases": len(self.cases) < FEW_CASES, "cases": self.cases}
+                "few_cases": min(without["judged"], with_["judged"]) < FEW_CASES, "cases": self.cases}
 
 
 def _round(value: Optional[float]) -> Optional[float]:
@@ -161,6 +168,14 @@ def _action(text: str) -> str:
     return str(data.get("action") or "").strip()[:600] if isinstance(data, dict) else text.strip()[:600]
 
 
+def names_lesson(answer: str, lesson: Lesson) -> bool:
+    """The answer quotes the recall header, the lesson's title or its id: the judge would see which arm
+    had the lesson."""
+    text = " ".join(answer.lower().split())
+    marks = [HEADER, lesson.title, lesson.id]
+    return any(len(m.strip()) >= 4 and " ".join(m.lower().split()) in text for m in marks if m)
+
+
 def _verdict(value: Any) -> str:
     text = str(value or "").strip().lower()
     return text if text in VERDICTS else "unclear"
@@ -177,17 +192,22 @@ class Runner:
         self.cmd = str(conf.get("command") or "") or llm.command(settings)
         self.judge_cmd = str(conf.get("judge_command") or "") or self.cmd
         self.timeout = float(conf["timeout_seconds"])
-        self.budget, self.cwd, self.answer = budget_usd, cwd, answer
+        if not isinstance(budget_usd, (int, float)) or math.isnan(budget_usd) or math.isinf(budget_usd) \
+                or budget_usd < 0:
+            raise ValueError("the budget must be a number of dollars, 0 or more")
+        self.budget, self.cwd, self.answer = float(budget_usd), cwd, answer
         self.rng = rng or random.Random(os.urandom(8))
 
     def _ask(self, result: Result, cmd: str, prompt: str) -> str:
-        if result.cost_known and result.cost_usd >= self.budget:
+        if result.cost_known and (result.cost_usd >= self.budget or
+                                  result.cost_usd + result.last_cost > self.budget):
             raise Budget()
         text, cost = self.answer(cmd, prompt, self.timeout, self.cwd)
         if cost is None:
             result.cost_known = False
         else:
             result.cost_usd += cost
+            result.last_cost = cost
         return text
 
     def run(self, lesson: Lesson, cases: List[Case], requested: int) -> Result:
@@ -199,6 +219,10 @@ class Runner:
             try:
                 answers = {name: _action(self._ask(result, self.cmd, arm_prompt(case, shown, nonce)))
                            for name, shown in arms}
+                if names_lesson(answers["with"], lesson):
+                    result.cases.append({"event": case.event, "without": "unclear", "with": "unclear",
+                                         "note": "the answer named the lesson"})
+                    continue
                 order = ["without", "with"]
                 self.rng.shuffle(order)  # the judge sees A and B only; which is which is random
                 reply = self._ask(result, self.judge_cmd, judge_prompt(case, answers[order[0]], answers[order[1]],
@@ -247,10 +271,13 @@ def render_result(data: Dict[str, Any]) -> str:
              f"repeat rate with the lesson    {_pct(w['rate'])} ({w['repeated']}/{w['judged']}, 95% CI {_span(w['ci'])})"]
     if data["difference"] is not None:
         lines.append(f"difference {data['difference'] * 100:+.0f} points (95% CI {_span(data['difference_ci'])})")
+    if o.get("unclear") or w.get("unclear"):
+        lines.append(f"unclear cases: without {o.get('unclear', 0)}, with {w.get('unclear', 0)}")
     lines.append(f"cost ${data['cost_usd']:.4f}" + ("" if data["cost_known"] else
-                                                    " (the command reported no cost: the budget could not be held)"))
+                                                    " (warning: the command reported no cost, so the budget could "
+                                                    "not be held; only --cases limited the run)"))
     if data["stopped"]:
         lines.append(f"stopped early: {data['stopped']}")
     if data["few_cases"]:
-        lines.append(f"warning: fewer than {FEW_CASES} cases; the intervals are wide, read this as a hint, not proof")
+        lines.append(f"warning: fewer than {FEW_CASES} judged cases in an arm; the intervals are wide, read this as a hint, not proof")
     return "\n".join(lines) + "\n"

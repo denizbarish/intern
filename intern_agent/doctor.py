@@ -9,7 +9,14 @@ what is missing, with the JSON to add. Exit 1 when anything is missing or wrong.
 Rule syntax (code.claude.com/docs/en/permissions): file paths use gitignore patterns, ``~/`` for the home
 folder and ``//`` for an absolute path. ``Edit(...)`` rules cover every built-in tool that edits files
 (Write, MultiEdit and NotebookEdit included); ``Write(path)`` rules are accepted but never match, so they
-are not suggested. Sandbox paths go in ``sandbox.filesystem.denyWrite`` (docs/en/sandboxing).
+are not suggested. Sandbox paths go in ``sandbox.filesystem.denyWrite`` (docs/en/sandboxing), and
+Claude Code adds the paths of ``Edit`` deny rules to the sandbox's deny list by itself, so a path an
+``Edit`` rule already denies counts for the sandbox too.
+
+Only the files that carry trust are asked for (``rules/``, ``integrity.json``, ``trusted_projects.json``,
+``rules.cache``, ``tools.cache``), not all of ``~/.intern``: intern's own commands run in the sandboxed
+shell and must still write lessons and events (``intern add``, ``capture``, ``promote``). A lesson file
+the agent edits cannot gain trust: untrusted lessons are also listed in ``integrity.json``.
 """
 from __future__ import annotations
 
@@ -23,6 +30,38 @@ from . import config, integrity
 from .rules import RuleBook
 
 PRIVATE_DIRS = ("", "lessons", "rules", "sessions", "archive")
+TRUST_FILES = ("integrity.json", "trusted_projects.json", "rules.cache", "tools.cache")
+
+
+def _absolute(path: str, edit_rule: bool) -> str:
+    """A rule or sandbox path as an absolute path: ``~/x`` and ``//x`` always; ``/x`` only for sandbox
+    paths (in a permission rule ``/x`` is relative to the settings file's folder)."""
+    if path.startswith("~/") or path == "~":
+        return os.path.realpath(os.path.expanduser(path))
+    if path.startswith("//"):
+        return os.path.realpath(path[1:])
+    if path.startswith("/") and not edit_rule:
+        return os.path.realpath(path)
+    return path
+
+
+def _covers(pattern: str, target: str) -> bool:
+    if pattern.endswith("/**"):
+        root = pattern[:-3]
+        return target == root or target.startswith(root.rstrip("/") + "/")
+    if "*" in pattern:
+        import fnmatch
+
+        return fnmatch.fnmatch(target, pattern)
+    return pattern == target
+
+
+def _edit_paths(deny: set) -> List[str]:
+    out = []
+    for rule in deny:
+        if rule.startswith("Edit(") and rule.endswith(")"):
+            out.append(_absolute(rule[5:-1], edit_rule=True))
+    return out
 
 
 def _pattern(path: Path) -> str:
@@ -63,9 +102,14 @@ def check(cwd: Path) -> Tuple[List[str], List[str], Dict[str, Any]]:
     files = settings_files(cwd)
     merged = [_read(path) for path in files]
     deny = {str(rule) for data in merged for rule in ((data.get("permissions") or {}).get("deny") or [])}
-    wanted = [f"Edit({_pattern(home)}/**)", f"Edit({_pattern(claude / 'projects')}/**)",
-              f"Edit({_pattern(claude)}/settings*.json)"]
-    missing = [rule for rule in wanted if rule not in deny]
+    targets = [(f"{_pattern(home / 'rules')}/**", str(home / "rules") + "/x")]
+    targets += [(_pattern(home / name), str(home / name)) for name in TRUST_FILES]
+    targets += [(f"{_pattern(claude / 'projects')}/**", str(claude / "projects") + "/x"),
+                (f"{_pattern(claude)}/settings*.json", str(claude / "settings.json")),
+                (f"{_pattern(claude / 'plugins')}/**", str(claude / "plugins") + "/x")]
+    denied = _edit_paths(deny)
+    missing = [f"Edit({rule})" for rule, probe in targets
+               if not any(_covers(pattern, os.path.realpath(probe)) for pattern in denied)]
     for rule in missing:
         problems.append(f"permissions.deny lacks {rule}")
     sandbox = {}
@@ -80,8 +124,16 @@ def check(cwd: Path) -> Tuple[List[str], List[str], Dict[str, Any]]:
         fs = (data.get("sandbox") or {}).get("filesystem") or {}
         deny_write |= {str(p) for p in fs.get("denyWrite") or []}
     if sandbox.get("enabled") is True:
-        needed = [_sandbox_path(home), _sandbox_path(claude / "projects")]
-        lacking = [p for p in needed if p not in deny_write]
+        written = [_absolute(path, edit_rule=False) for path in deny_write] + denied
+        needed = [(_sandbox_path(home / "rules"), str(home / "rules") + "/x")]
+        needed += [(_sandbox_path(home / name), str(home / name)) for name in TRUST_FILES]
+        needed += [(_sandbox_path(claude / "projects"), str(claude / "projects") + "/x")]
+        lacking = [path for path, probe in needed
+                   if not any(_covers(p if p.endswith("/**") or "*" in p else p.rstrip("/") + "/**",
+                                      os.path.realpath(probe)) for p in written)]
+        if any(_covers(p.rstrip("/") + "/**", os.path.realpath(home / "lessons" / "x")) for p in written):
+            notes.append(f"the sandbox denies writes to all of {_sandbox_path(home)}: `intern add`, `capture` "
+                         "and `promote` fail inside it; deny only the trust files listed by this check")
         for path in lacking:
             problems.append(f"sandbox.filesystem.denyWrite lacks {path}")
         if lacking:
@@ -89,7 +141,7 @@ def check(cwd: Path) -> Tuple[List[str], List[str], Dict[str, Any]]:
     else:
         notes.append("the Bash sandbox is off: shell writes to intern's files are stopped only by intern's own "
                      "guard rules (a speed bump). Turning it on with sandbox.filesystem.denyWrite for "
-                     f"{_sandbox_path(home)} makes that a boundary")
+                     f"{_sandbox_path(home / 'rules')} and intern's trust files makes that a boundary")
     for name in PRIVATE_DIRS:
         folder = home / name if name else home
         try:

@@ -6,7 +6,9 @@ prints them). What this module adds is a speed bump: lessons written from an age
 ``untrusted``, and the commands that grant trust refuse to run from one and ask a person on
 ``/dev/tty`` to type the id back. Clearing these variables (``env -u``, ``env -i``) or faking a terminal
 (``script``) gets past the check; the built-in guard rules deny those commands and the permission rules
-are what stop the agent for real.
+are what stop the agent for real. An agent can also start ``intern approve`` under a pseudo-terminal it
+controls (``pty.fork``, ``expect``) with a clean environment and type the id itself: an accepted risk,
+written down in docs/security.md. The guard denies such commands when they call intern.
 
 A variable counts when it is present at all, even empty:
 
@@ -31,8 +33,14 @@ def in_agent(env: Optional[Mapping[str, str]] = None) -> bool:
 
 
 def open_tty() -> IO[str]:
-    """The controlling terminal, never stdin: a pipe into stdin is not a person."""
-    return open("/dev/tty", "r+", encoding="utf-8")
+    """The controlling terminal, never stdin: a pipe into stdin is not a person.
+
+    ``open("/dev/tty", "r+")`` fails on macOS (a tty is not seekable, so the buffered read-write object
+    raises io.UnsupportedOperation); an unbuffered FileIO under a write-through text wrapper works on
+    macOS and Linux."""
+    import io
+
+    return io.TextIOWrapper(io.FileIO("/dev/tty", "r+"), encoding="utf-8", write_through=True)
 
 
 def person_confirms(question: str, token: str, opener: Optional[Callable[[], IO[str]]] = None) -> Tuple[bool, str]:

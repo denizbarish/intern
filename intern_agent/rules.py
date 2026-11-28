@@ -13,8 +13,12 @@ once a match runs, so every pattern passes two checks before it can reach the gu
 1. **Structure** (``redos_shape``): the parsed pattern may not nest a repeat inside a repeat (``(a+)+``,
    ``(x*)*``) or repeat a choice whose branches can start with the same character (``(a|ab)*``). This
    runs again every time a rule file is loaded, so a hand-edited rule cannot bring a bad pattern in.
-2. **Probe** (``backtracking_risk``): in a child process killed at a deadline, the pattern must finish
-   within ``PROBE_MS`` on hostile 50 KB inputs built from its own literal characters and runs.
+2. **Probe** (``backtracking_risk``): in a child process killed at a deadline, the pattern runs on hostile
+   inputs built from its own literal characters and runs, at 25 KB and at 50 KB. It is refused when the
+   50 KB run takes over ``PROBE_MS`` (500 ms), or when doubling the input multiplies the time by more
+   than ``PROBE_GROWTH`` while the time is large enough to measure: that is cubic or exponential growth.
+   Quadratic growth (a factor of about 4, as in ``git push.*--force`` on a long line) is accepted; the
+   structure check already refuses the catastrophic shapes.
 """
 from __future__ import annotations
 
@@ -45,7 +49,9 @@ DECISIONS = ("ask", "deny")
 MAX_PATTERN = 300
 MAX_MESSAGE = 200
 MAX_TEXT = 300
-PROBE_MS = 50
+PROBE_MS = 500  # on the 50 KB input
+PROBE_GROWTH = 6.0  # time(2n) / time(n); quadratic is about 4, cubic 8
+PROBE_FLOOR_MS = 100.0  # below this a ratio is timer noise (a busy machine, a GC pause)
 PROBE_DEADLINE = 2.0  # seconds per pattern for the whole probe run; a stuck match is killed here
 _ID = re.compile(r"R-[0-9a-f]{6,32}")
 _TOOL = re.compile(r"\*|[A-Za-z_][A-Za-z0-9_.-]{0,80}")
@@ -57,21 +63,32 @@ _WILD = None  # first-character set that may be anything
 _PROBE = r"""
 import json, random, re, sys, time
 jobs, size, limit = json.loads(sys.stdin.read()), int(sys.argv[1]), float(sys.argv[2])
-rnd = random.Random(7)
+growth, floor = float(sys.argv[3]), float(sys.argv[4])
+def inputs(units, n):
+    rnd = random.Random(7)
+    out = []
+    for unit in units:
+        text = unit * max(1, n // len(unit))
+        out += [text, text + "\x00", text + "\n!"]
+    chars = sorted({c for u in units for c in u})
+    out.append("".join(rnd.choice(chars + ["\n", "\t", "!"]) for _ in range(n)))
+    return out
+def timed(rx, text):
+    started = time.perf_counter()
+    rx.search(text)
+    return (time.perf_counter() - started) * 1000
 for pattern, units in jobs:
     rx = re.compile(pattern, re.M)
-    probes = []
-    for unit in units:
-        text = unit * max(1, size // len(unit))
-        probes += [text, text + "\x00", text + "\n!"]
-    chars = sorted({c for u in units for c in u})
-    probes.append("".join(rnd.choice(chars + ["\n", "\t", "!"]) for _ in range(size)))
-    for text in probes:
-        started = time.perf_counter()
-        rx.search(text)
-        took = (time.perf_counter() - started) * 1000
-        if took > limit:
-            print(json.dumps({"slow": pattern, "ms": round(took)}))
+    for half, full in zip(inputs(units, size // 2), inputs(units, size)):
+        small = timed(rx, half)
+        if small > limit:
+            print(json.dumps({"slow": pattern, "ms": round(small)}))
+            sys.exit(0)
+        big = timed(rx, full)
+        if big > floor and big <= limit:  # measure again before calling it a growth: the fastest of two
+            small, big = min(small, timed(rx, half)), min(big, timed(rx, full))
+        if big > limit or (big > floor and big / max(small, 0.01) > growth):
+            print(json.dumps({"slow": pattern, "ms": round(big), "growth": round(big / max(small, 0.01), 1)}))
             sys.exit(0)
 print(json.dumps({"ok": True}))
 """
@@ -237,7 +254,8 @@ def backtracking_risk(patterns: List[str], size: int = MAX_SUBJECT, limit_ms: fl
         return None
     jobs = [[pattern, probe_units(pattern)] for pattern in patterns]
     try:
-        done = subprocess.run([sys.executable, "-I", "-S", "-c", _PROBE, str(size), str(limit_ms)],
+        done = subprocess.run([sys.executable, "-I", "-S", "-c", _PROBE, str(size), str(limit_ms), str(PROBE_GROWTH),
+                               str(PROBE_FLOOR_MS)],
                               input=json.dumps(jobs), capture_output=True, text=True,
                               timeout=PROBE_DEADLINE * len(patterns))
     except subprocess.TimeoutExpired:
@@ -249,7 +267,9 @@ def backtracking_risk(patterns: List[str], size: int = MAX_SUBJECT, limit_ms: fl
     except (ValueError, IndexError):
         return "could not test the pattern"
     if result.get("slow"):
-        return f"pattern {result['slow']!r} took {result['ms']} ms on a {size // 1000} KB input (limit {limit_ms:g})"
+        grew = f", {result['growth']}x when the input doubled" if result.get("growth") else ""
+        return (f"pattern {result['slow']!r} took {result['ms']} ms on a {size // 1000} KB input{grew} "
+                f"(limit {limit_ms:g} ms, growth {PROBE_GROWTH:g}x)")
     return None
 
 

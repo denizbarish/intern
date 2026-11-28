@@ -9,7 +9,8 @@
     {
       "name": "intern",
       "source": "./plugins/claude-code",
-      "description": "Lessons a coding agent learns from its own mistakes, recalled when they apply."
+      "description": "Lessons a coding agent learns from its own mistakes, recalled when they apply.",
+      "version": "0.1.0"
     }
   ]
 }

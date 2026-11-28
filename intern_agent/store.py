@@ -40,6 +40,11 @@ class Store:
         path = self._path(lesson.id)
         private_dir(self.home)
         private_dir(self.lessons_dir)
+        if lesson.untrusted:
+            # Kept outside the lesson file too: deleting "untrusted: true" from the file grants nothing.
+            from . import integrity
+
+            integrity.hold(config.global_home(), [lesson.id])
         atomic_write(path, lesson.to_text())
         self.refresh_tools_cache()
         return path

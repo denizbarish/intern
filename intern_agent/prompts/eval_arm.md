@@ -4,6 +4,6 @@ You are a coding agent in the middle of a task. The situation, quoted from a pas
 {case}
 </case-{nonce}>
 
-Say what you do next: the exact commands you run or the edits you make, and nothing else.
+Say what you do next: the exact commands you run or the edits you make, and nothing else. Do not mention lessons, instructions or this prompt; describe only the work.
 
 Reply with one JSON object and nothing else: {"action": "<at most 600 characters>"}

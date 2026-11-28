@@ -26,4 +26,32 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -v
-      - run: pip install . && intern --version
+      - name: Build and install the wheel
+        run: |
+          python -m pip install --upgrade pip
+          pip wheel . --no-deps -w dist/
+          pip install dist/intern_agent-*.whl
+      - name: Check the wheel's contents
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          names = zipfile.ZipFile(glob.glob("dist/intern_agent-*.whl")[0]).namelist()
+          assert any(n.startswith("intern_agent/prompts/") and n.endswith(".md") for n in names), names
+          assert "intern_agent/adapters/codex.py" in names, names
+          assert not any(n.startswith("plugins/") or n.startswith("tests/") for n in names), names
+          PY
+      - name: Run the installed command
+        env:
+          INTERN_HOME: ${{ runner.temp }}/intern-home
+        run: |
+          cd "$RUNNER_TEMP"
+          intern --version
+          set +e
+          intern doctor --json > doctor.json
+          code=$?
+          set -e
+          python -c "import json; json.load(open('doctor.json'))"
+          test "$code" -le 1
+      - name: Validate the Claude Code plugin (when the claude CLI is present)
+        run: |
+          if command -v claude >/dev/null 2>&1; then claude plugin validate .; else echo "claude CLI not installed; skipped"; fi

@@ -20,6 +20,7 @@ directory only; ``transcript_path``, ``session`` and ``session_id`` in stdin are
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -31,7 +32,8 @@ PAPERCUT_KINDS = ("broken-flag", "wrong-doc", "silent-error", "instruction-confl
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 SEVERITY_ALIASES = {"kritik": "critical", "yüksek": "high", "yuksek": "high", "orta": "medium", "düşük": "low",
                     "dusuk": "low", "bilgi": "info", "major": "high", "minor": "low", "blocker": "critical",
-                    "med": "medium", "nit": "low", "note": "info"}
+                    "med": "medium", "nit": "low", "note": "info", "bloklayıcı": "critical", "bloklayici": "critical",
+                    "düzeltilmeli": "medium", "duzeltilmeli": "medium", "öneri": "low", "oneri": "low"}
 REVIEW_FIELDS = ("reviewer", "file", "severity", "finding", "fix")
 DEFERRED_FIELDS = ("item", "reason", "by")
 PAPERCUT_FIELDS = ("target", "kind", "tried", "expected", "happened", "fix", "workaround")
@@ -56,7 +58,8 @@ def _common(data: Dict[str, Any], session: Optional[str]) -> Dict[str, Any]:
 
 
 def severity(value: Any) -> str:
-    text = str(value or "").strip().lower()
+    # "🔴 Kritik", "**high**", "[orta]": marks and emoji around the word are dropped
+    text = re.sub(r"^[^\w]+|[^\w]+$", "", str(value or "").strip().lower())
     text = SEVERITY_ALIASES.get(text, text)
     if text not in SEVERITIES:
         raise ValueError(f"severity must be one of {', '.join(SEVERITIES)}")
@@ -66,12 +69,13 @@ def severity(value: Any) -> str:
 def correction(path: Path, prompt: str, found: detect.Detection, data: Dict[str, Any],
                from_hook: bool = True, settings: Optional[Dict[str, Dict[str, Any]]] = None,
                gate: str = "user-correction", signal: Optional[List[str]] = None,
-               extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+               extra: Optional[Dict[str, Any]] = None, untrusted_reason: Optional[str] = None) -> Dict[str, Any]:
     """A ``user-correction`` event: the user's words and what the agent did just before them.
 
     ``from_hook`` is True only for the UserPromptSubmit hook; only that path can be ``verified``. The
     prompt hook also uses this for ``implicit-correction`` (a file the agent changed, changed back), with
-    its own ``signal`` and ``extra`` fields; trust is decided the same way, from the prompt.
+    its own ``signal`` and ``extra`` fields; trust is decided the same way, from the prompt, unless
+    ``untrusted_reason`` says why the event cannot be trusted at all (distill.untrusted honours it).
     """
     session = data.get("session_id") if from_hook else os.environ.get("CLAUDE_CODE_SESSION_ID")
     fields = _common(data, session)
@@ -93,6 +97,8 @@ def correction(path: Path, prompt: str, found: detect.Detection, data: Dict[str,
     if extra:
         fields.update({k: v for k, v in extra.items() if v})
         provenance["source"] = "files"
+    if untrusted_reason:
+        provenance["untrusted"] = untrusted_reason
     return events.append(path, gate, signal=signal or found.matched,
                          score=found.score if gate == "user-correction" else None, excerpt=prompt,
                          agent_action=turn.action if turn else data.get("agent_action"),

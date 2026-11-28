@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from . import __version__, agentenv, capture, config, events, retrieve, trust
+from .adapters import AGENTS
 from .entry import HOOK_EVENTS
 from .lesson import KINDS, Lesson, Scope, new_id
 from .redact import redact
@@ -230,7 +231,11 @@ def cmd_recall(args: argparse.Namespace) -> int:
     query = retrieve.Query(prompt=str(data.get("prompt") or ""), cwd=cwd, tool=data.get("tool") or None,
                            tool_input=data.get("tool_input"), files=[str(f) for f in files],
                            project=capture.project_name(cwd))
-    result = retrieve.recall(all_lessons(stores_for(Path(cwd))), query, config.load(), tool_only=args.tool_only)
+    from . import integrity
+
+    held = integrity.withheld(config.global_home())
+    lessons = [(name, lesson) for name, lesson in all_lessons(stores_for(Path(cwd))) if lesson.id not in held]
+    result = retrieve.recall(lessons, query, config.load(), tool_only=args.tool_only)
     if args.json:
         print(json.dumps(result.to_dict(), ensure_ascii=False))
     else:
@@ -244,7 +249,7 @@ def cmd_recall(args: argparse.Namespace) -> int:
 def cmd_hook(args: argparse.Namespace) -> int:
     from .entry import hook
 
-    return hook(args.event)
+    return hook(args.event, args.agent)
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
@@ -298,14 +303,14 @@ def cmd_approve(args: argparse.Namespace) -> int:
     if lesson is None:
         print(f"intern: no lesson {args.id}", file=sys.stderr)
         return 1
-    if not lesson.untrusted:
+    from . import integrity
+
+    if not lesson.untrusted and lesson.id not in integrity.withheld(config.global_home()):
         print(f"{lesson.id} is already trusted")
         return 0
     refused = _person("approve", f"Recall {lesson.id} ({lesson.title})?", lesson.id)
     if refused is not None:
         return refused
-    from . import integrity
-
     lesson = store.get(lesson.id) or lesson
     lesson.untrusted = False
     store.save(lesson)
@@ -463,14 +468,27 @@ def cmd_report(args: argparse.Namespace) -> int:
 def cmd_export(args: argparse.Namespace) -> int:
     from . import counters, export
 
-    if not args.agents_md:
-        print("intern: export needs --agents-md", file=sys.stderr)
+    if not (args.agents_md or args.format):
+        print("intern: export needs --agents-md or --format agents|claude|cursor", file=sys.stderr)
         return 2
-    text = export.block(_stores(), _book(), counters.tally(_stats_path()))
+    fmt = args.format or "agents"
+    project = None
+    if args.project:
+        root = config.find_root(Path.cwd())
+        if root is None:
+            raise ValueError("--project needs to run inside a repository")
+        project = root.name
+    text = export.block(stores_for(Path.cwd()), _book(), counters.tally(_stats_path()), project)
+    preamble = export.CURSOR_FRONTMATTER if fmt == "cursor" else ""
     if not args.write:
-        sys.stdout.write(text)
+        sys.stdout.write(preamble + text)
         return 0
-    changed = export.write(Path(args.write).expanduser(), text)
+    target = Path(args.write).expanduser()
+    if fmt == "cursor" and target.suffix != ".mdc":
+        raise ValueError("Cursor reads project rules only from .mdc files, e.g. .cursor/rules/intern.mdc")
+    if fmt == "cursor":
+        target.parent.mkdir(parents=True, exist_ok=True)
+    changed = export.write(target, text, preamble)
     print(f"{'updated' if changed else 'unchanged'}: {args.write}")
     return 0
 
@@ -497,19 +515,32 @@ def cmd_import_review(args: argparse.Namespace) -> int:
     findings, skipped = review.parse(text)
     path = Store(config.global_home(), "global").events_path
     languages = config.load()["detect"]["languages"]
+    seen = review.recorded_keys(path)
+    fresh, duplicates = [], 0
+    for finding in findings:
+        key = review.key(finding)
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        fresh.append(finding)
+    findings = fresh
     ids = []
     for finding in findings:
         if not args.dry_run:
             ids.append(capture.capture(path, "review-finding", dict(finding, reviewer=args.reviewer), languages)["id"])
     if args.json:
-        print(json.dumps({"findings": findings, "events": ids, "skipped": skipped}, ensure_ascii=False))
+        print(json.dumps({"findings": findings, "events": ids, "skipped": skipped, "duplicates": duplicates},
+                         ensure_ascii=False))
     else:
+        if duplicates:
+            print(f"{duplicates} findings already recorded, left out")
         for finding in findings:
-            where = finding["file"] + (f":{finding['line']}" if finding.get("line") else "")
+            where = (finding.get("file") or "-") + (f":{finding['line']}" if finding.get("line") else "")
             print(f"{'would record' if args.dry_run else 'recorded'} {finding['severity']:8s} {where}  "
                   f"{finding['finding'][:80]}")
         print(f"{len(findings)} findings, {skipped} lines with | skipped")
-    return 0 if findings or not skipped else 1
+    return 0 if findings or duplicates or not skipped else 1
 
 
 def _confirm_spend(calls: int, budget: float) -> Optional[int]:
@@ -663,8 +694,10 @@ def build_parser() -> argparse.ArgumentParser:
     rec.add_argument("--json", action="store_true")
     rec.set_defaults(func=cmd_recall)
 
-    hk = sub.add_parser("hook", help="Claude Code hook entry point (reads the hook JSON on stdin)")
+    hk = sub.add_parser("hook", help="hook entry point for an agent (reads the hook JSON on stdin)")
     hk.add_argument("event", choices=HOOK_EVENTS)
+    hk.add_argument("--agent", choices=AGENTS, default="claude-code",
+                    help="whose hook format to read and write (default claude-code)")
     hk.set_defaults(func=cmd_hook)
 
     tr = sub.add_parser("trust", help="recall lessons from this repository's .intern/ (you vouch for them)")
@@ -754,8 +787,11 @@ def build_parser() -> argparse.ArgumentParser:
     im.add_argument("--json", action="store_true")
     im.set_defaults(func=cmd_import)
 
-    ex = sub.add_parser("export", help="a managed block of rules and lessons for AGENTS.md or CLAUDE.md")
-    ex.add_argument("--agents-md", action="store_true", help="print the block (the only format for now)")
+    ex = sub.add_parser("export", help="a managed block of rules and lessons for AGENTS.md, CLAUDE.md or Cursor")
+    ex.add_argument("--agents-md", action="store_true", help="the AGENTS.md block (same as --format agents)")
+    ex.add_argument("--format", choices=("agents", "claude", "cursor"),
+                    help="agents (AGENTS.md), claude (CLAUDE.md) or cursor (.cursor/rules/intern.mdc)")
+    ex.add_argument("--project", action="store_true", help="only this repository's lessons and their rules")
     ex.add_argument("--write", metavar="PATH", help="put the block into this file, replacing an earlier one")
     ex.set_defaults(func=cmd_export)
     return parser

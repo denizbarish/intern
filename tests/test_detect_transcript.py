@@ -157,7 +157,7 @@ class TranscriptTest(unittest.TestCase):
         for command in ("git clone x", "git pull", "git fetch origin", "npx create-app", "pip install foo",
                         "gh api repos/a/b"):
             self.assertTrue(is_outside("Bash", {"command": command}), command)
-        for command in ("ls -la", "cat log | tail", "git status && git diff"):
+        for command in ("ls -la", "cat log | tail"):
             self.assertFalse(is_outside("Bash", {"command": command}), command)
         for name in ("Agent", "Task", "mcp__memory__read", "SomeNewTool"):
             self.assertTrue(is_outside(name, {}), name)

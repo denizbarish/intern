@@ -1,4 +1,6 @@
-"""Claude Code adapter: what ``intern hook <event>`` does with a hook's JSON input.
+"""What ``intern hook <event>`` does with a canonical hook input (adapters/ turns each agent's input into
+it, and the output back). The transcript-based parts (verified corrections, implicit signals) apply only
+when the input comes from Claude Code with its own session transcript.
 
 - ``user-prompt`` (UserPromptSubmit): records a correction candidate when the prompt looks like one, and
   an implicit correction when a file the agent changed was changed back (implicit.py), then adds the
@@ -75,7 +77,8 @@ def _recall(data: Dict[str, Any], query: retrieve.Query, settings: Dict[str, Dic
         for store in stores:  # the fast path in entry.py found a stale cache; make it fresh again
             if store.lessons_dir.exists() and toolcache.read(store.home) is None:
                 store.refresh_tools_cache()
-    lessons = all_lessons(stores)
+    held = integrity.withheld(home)  # saved untrusted, never approved: whatever the file says now
+    lessons = [(name, lesson) for name, lesson in all_lessons(stores) if lesson.id not in held]
     if not (trust_ok and rules_ok):
         approved = integrity.approved(home)
         lessons = [(name, lesson) for name, lesson in lessons
@@ -120,14 +123,25 @@ def _implicit(data: Dict[str, Any], prompt: str, found: detect.Detection, events
     """A file the agent changed is different now: the user undid or redid its work (implicit.py)."""
     from . import implicit
 
-    changed = implicit.changed_files(config.global_home(), data.get("session_id"))
+    home = config.global_home()
+    declared = str((settings.get("claude") or {}).get("config_dir") or "")
+    seen = implicit.refresh(home, data, declared)  # a turn stopped with Esc had no Stop to record its edits
+    changed = implicit.changed_files(home, data.get("session_id"))
     if not implicit.worth_reporting(changed, prompt, found.candidate):
         return
     signal = ["reverted"] if any(item["reverted"] for item in changed) else ["edited-after-agent"]
     extra = {"paths": [item["path"] for item in changed][:10],
              "reverted": [item["path"] for item in changed if item["reverted"]][:10]}
+    # A changed file alone proves nothing: a background process of the agent can change it after the turn.
+    why = None
+    if not found.candidate:
+        why = "the prompt is not a correction; a changed file alone does not show who changed it"
+    elif seen["background"]:
+        why = "a background command of the agent may still be running and could have changed the file"
+    elif not seen["read"]:
+        why = "the session transcript could not be read to rule out the agent's own edits"
     capture.correction(events_path, prompt, found, data, settings=settings, gate="implicit-correction",
-                       signal=signal, extra=extra)
+                       signal=signal, extra=extra, untrusted_reason=why)
 
 
 def pre_tool(data: Dict[str, Any], settings: Dict[str, Dict[str, Any]]) -> str:
