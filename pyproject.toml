@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "intern-agent"
+dynamic = ["version"]
+description = "Lessons a coding agent learns from its own mistakes, and checks that it keeps them."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dependencies = []
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Environment :: Console",
+  "Topic :: Software Development",
+]
+
+[project.scripts]
+intern = "intern_agent.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/denizbarish/intern"
+
+[tool.setuptools]
+packages = ["intern_agent"]
+
+[tool.setuptools.dynamic]
+version = { attr = "intern_agent.__version__" }
