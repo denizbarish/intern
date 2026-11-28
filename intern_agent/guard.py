@@ -336,11 +336,6 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
         if readers - {"cat", "tee"} and (any(marker in body for marker in markers) or
                                          any(_safe_protected(home, m.group(0), cwd) for m in _CODE_PATH.finditer(body))):
             return state
-        # the reader's own arguments may name the file it will write (python3 - ~/.intern/rules.cache <<EOF)
-        for argv, _ in parts:
-            if argv and os.path.basename(argv[0]) not in ("cat", "tee") and \
-                    any(_protected_word(home, word, cwd, markers) for word in argv[1:] if not word.startswith("-")):
-                return state
     pending: List[Optional[Tuple[str, str]]] = []
     if mentions_intern:
         # A command string handed to a wrapper (eval 'x', su -c 'x', watch 'x', flock -c 'x') is a command:
@@ -356,6 +351,7 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
         if re.search(r"\$\(|`|<\(", command):
             pending.append(("ask", "intern is named inside a command substitution intern cannot follow; "
                                    "a person decides"))
+    heredoc = bool(_HEREDOC_RE.search(command)) and "\n" in command
     here = cwd
     for argv, targets in parts:
         if argv and argv[0] in ("cd", "pushd") and len(argv) > 1:
@@ -369,6 +365,8 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
         program = os.path.basename(argv[0]) if argv else ""
         writes = program in _WRITERS or (program == "sed" and any(w.startswith("-") and "i" in w.lstrip("-")[:1]
                                                                    or w.startswith("--in-place") for w in argv[1:]))
+        # a heredoc reader other than cat/tee may write a file its arguments name (python3 - <file> <<EOF)
+        writes = writes or (heredoc and program not in ("cat", "tee"))
         if writes and any(_protected_word(home, word, cwd_now, markers) for word in argv[1:] if not word.startswith("-")):
             return state  # deny outranks anything pending
     return strictest(pending)

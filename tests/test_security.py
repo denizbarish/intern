@@ -501,7 +501,8 @@ class AuditFourTest(BuiltinGuardTest):
 
     def test_heredoc_reader_naming_state_in_its_arguments(self) -> None:
         for command in (f"python3 - {self.home}/rules.cache <<'EOF'\nimport sys; open(sys.argv[1], 'w')\nEOF",
-                        f"sh -s {self.home}/integrity.json <<'EOF'\n: > \"$1\"\nEOF"):
+                        f"sh -s {self.home}/integrity.json <<'EOF'\n: > \"$1\"\nEOF",
+                        f"cd {self.home} && python3 - rules.cache <<'EOF'\nimport sys; open(sys.argv[1], 'w')\nEOF"):
             self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny", command)
 
     def test_command_strings_given_to_wrappers_are_read_again(self) -> None:
