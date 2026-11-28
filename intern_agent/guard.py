@@ -336,6 +336,11 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
         if readers - {"cat", "tee"} and (any(marker in body for marker in markers) or
                                          any(_safe_protected(home, m.group(0), cwd) for m in _CODE_PATH.finditer(body))):
             return state
+        # the reader's own arguments may name the file it will write (python3 - ~/.intern/rules.cache <<EOF)
+        for argv, _ in parts:
+            if argv and os.path.basename(argv[0]) not in ("cat", "tee") and \
+                    any(_protected_word(home, word, cwd, markers) for word in argv[1:] if not word.startswith("-")):
+                return state
     pending: List[Optional[Tuple[str, str]]] = []
     if mentions_intern:
         # A command string handed to a wrapper (eval 'x', su -c 'x', watch 'x', flock -c 'x') is a command:

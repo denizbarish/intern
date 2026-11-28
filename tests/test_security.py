@@ -499,6 +499,11 @@ class AuditFourTest(BuiltinGuardTest):
         folder.mkdir()
         self.assertEqual(self.pre_tool(f"git -C {folder} rm x")[1], "")
 
+    def test_heredoc_reader_naming_state_in_its_arguments(self) -> None:
+        for command in (f"python3 - {self.home}/rules.cache <<'EOF'\nimport sys; open(sys.argv[1], 'w')\nEOF",
+                        f"sh -s {self.home}/integrity.json <<'EOF'\n: > \"$1\"\nEOF"):
+            self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny", command)
+
     def test_command_strings_given_to_wrappers_are_read_again(self) -> None:
         for command in ("su -c 'intern approve L-aaaaaa' me", "flock -c 'intern trust' /tmp/l",
                         "parallel ::: 'intern approve-rule R-123456'", "eval 'cd /tmp; intern disable-rule R-1'"):
