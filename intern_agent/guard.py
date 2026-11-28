@@ -224,7 +224,7 @@ def _subcommand(argv: List[str], start: int) -> str:
     return rest[0] if rest else ""
 
 
-_MEMORY_PATH = re.compile(r"[^\s'\"<>|;&]*/\.claude/projects/[^/\s'\"]+/memory/[^\s'\"<>|;&]*")
+_MEMORY_PATH = re.compile(r"[^\s'\"<>|;&]*/projects/[^/\s'\"]+/memory/[^\s'\"<>|;&]*")
 
 
 _CODE_PATH = re.compile(r"(?:~|/)[^\s'\"(),;]{2,}")
