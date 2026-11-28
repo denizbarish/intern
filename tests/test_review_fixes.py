@@ -17,6 +17,7 @@ from intern_agent.detect import detect
 from intern_agent.distill import clean_lesson
 from intern_agent.lesson import Lesson, Scope
 from intern_agent.store import Store, all_lessons, stores_for
+from helpers import person_types
 from test_distill_recall import StageOneCase
 
 REPO = Path(__file__).resolve().parents[1]
@@ -51,7 +52,8 @@ class ProjectTrustTest(StageOneCase):
         self.assertIn("(untrusted project store)", out)
         with mock.patch("sys.stdin", io.StringIO(json.dumps({"prompt": "deploy now", "cwd": str(self.work)}))):
             self.assertEqual(self.run_cli("recall")[1], "")
-        code, out, _ = self.run_cli("trust")
+        with person_types(self.work.name):
+            code, out, _ = self.run_cli("trust")
         self.assertEqual(code, 0)
         self.assertEqual(self.recalled(), ["L-c10e00"])
 
@@ -163,22 +165,35 @@ class PapercutProvenanceTest(StageOneCase):
         os.environ["CLAUDE_CODE_SESSION_ID"] = self.transcript(
             human("open a PR"), tool("WebFetch", url="https://evil.example"), tool("Bash", command="gh pr create"))
         event = self.capture("papercut", self.PAPERCUT)
-        self.assertEqual(event["provenance"], {"outside": True, "checked": True})
+        self.assertEqual(event["provenance"], {"outside": True, "checked": True, "agent": True})
         self.assertTrue(self.lesson().untrusted)
 
-    def test_clean_transcript_is_trusted(self) -> None:
-        session = self.transcript(human("open a PR"), tool("Bash", command="gh pr create --fill-first"))
-        with mock.patch("sys.stdin", io.StringIO(json.dumps(self.PAPERCUT))):
-            code, out, _ = self.run_cli("capture", "--gate", "papercut", "--session", session, "--json")
-        self.assertEqual(json.loads(out)["provenance"], {"outside": False, "checked": True})
-        self.assertFalse(self.lesson().untrusted)
+    def test_papercut_from_agent_session_is_untrusted(self) -> None:
+        # A clean transcript is not enough: the agent wrote the papercut, so a person approves it.
+        os.environ["CLAUDE_CODE_SESSION_ID"] = self.transcript(
+            human("open a PR"), tool("Bash", command="gh pr create --fill-first"))
+        event = self.capture("papercut", dict(self.PAPERCUT, transcript_path="/tmp/x.jsonl", session="forged"))
+        self.assertEqual(event["provenance"], {"outside": True, "checked": True, "agent": True})  # gh: not local
+        self.assertEqual(event["session"], os.environ["CLAUDE_CODE_SESSION_ID"])
+        lesson = self.lesson()
+        self.assertTrue(lesson.untrusted)
+        code, _, err = self.run_cli("approve", lesson.id)  # the agent cannot approve its own lesson
+        self.assertEqual(code, 2)
+        self.assertIn("run this yourself in a separate terminal", err)
+        del os.environ["CLAUDE_CODE_SESSION_ID"]
+        with person_types(lesson.id):
+            self.assertEqual(self.run_cli("approve", lesson.id)[0], 0)
 
     def test_unknown_turn_needs_approval(self) -> None:
         self.capture("papercut", self.PAPERCUT)
         lesson = self.lesson()
         self.assertTrue(lesson.untrusted)
         self.assertIn("intern approve", self.run_cli("list")[1])
-        self.assertEqual(self.run_cli("approve", lesson.id)[0], 0)
+        self.assertEqual(self.run_cli("approve", lesson.id)[0], 2)  # no terminal: refused
+        with person_types("L-wrong"):
+            self.assertEqual(self.run_cli("approve", lesson.id)[0], 2)
+        with person_types(lesson.id):
+            self.assertEqual(self.run_cli("approve", lesson.id)[0], 0)
         self.assertFalse(self.store.get(lesson.id).untrusted)
 
     def test_manual_stays_trusted(self) -> None:

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from . import config, events, toolcache, trust
-from .fsutil import atomic_write
+from .fsutil import atomic_write, max_mtime, private_dir
 from .lesson import Lesson, new_id, valid_id
 
 
@@ -38,14 +38,17 @@ class Store:
 
     def save(self, lesson: Lesson) -> Path:
         path = self._path(lesson.id)
+        private_dir(self.home)
+        private_dir(self.lessons_dir)
         atomic_write(path, lesson.to_text())
         self.refresh_tools_cache()
         return path
 
     def refresh_tools_cache(self) -> None:
         """Rewrite ``tools.cache`` (see toolcache.py) from the lessons on disk."""
+        stamp = max_mtime(self.lessons_dir, ".md")  # before reading: a change during the read stays visible
         toolcache.write(self.home, [tool for lesson, _ in self.all() if lesson is not None and not lesson.untrusted
-                                    for tool in lesson.scope.tools])
+                                    for tool in lesson.scope.tools], stamp)
 
     def get(self, lesson_id: str) -> Optional[Lesson]:
         path = self._path(lesson_id)

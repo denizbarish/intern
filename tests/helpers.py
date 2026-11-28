@@ -8,7 +8,46 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from intern_agent.agentenv import AGENT_ENV
 from intern_agent.cli import main
+
+
+class FakeTTY:
+    """Stands in for /dev/tty: what the prompt wrote, and the line the person types."""
+
+    def __init__(self, answer: str) -> None:
+        self.answer, self.written = answer, ""
+
+    def write(self, text: str) -> None:
+        self.written += text
+
+    def flush(self) -> None:
+        pass
+
+    def readline(self) -> str:
+        return self.answer + "\n"
+
+    def __enter__(self) -> "FakeTTY":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        pass
+
+
+def person_types(answer: str):
+    """Patch the terminal so a person seems to type ``answer`` at the confirmation prompt."""
+    from unittest import mock
+
+    return mock.patch("intern_agent.agentenv.open_tty", lambda: FakeTTY(answer))
+
+
+def no_terminal():
+    from unittest import mock
+
+    def fail():
+        raise OSError("no tty")
+
+    return mock.patch("intern_agent.agentenv.open_tty", fail)
 
 
 class TempHome(unittest.TestCase):
@@ -21,16 +60,24 @@ class TempHome(unittest.TestCase):
         self.work = self.root / "work"
         self.work.mkdir()
         self._env = os.environ.get("INTERN_HOME")
-        self._saved_env = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID")}
+        # The suite may itself run inside an agent session; tests start as a person in a terminal.
+        self._saved_env = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", *AGENT_ENV)}
         self._cwd = os.getcwd()
         os.environ["INTERN_HOME"] = str(self.home)
         # Never read the real ~/.claude: transcripts are looked up under a temporary config dir.
         self.claude = self.root / "claude"
         os.environ["CLAUDE_CONFIG_DIR"] = str(self.claude)
-        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        for key in AGENT_ENV:
+            os.environ.pop(key, None)
         os.chdir(self.work)
+        # The suite runs with CLAUDE_CONFIG_DIR at a temporary folder; declare it, as a user would.
+        self.home.mkdir(mode=0o700)
+        (self.home / "config.toml").write_text(f'[claude]\nconfig_dir = "{self.claude}"\n', encoding="utf-8")
+        self._tty = no_terminal()  # tests never reach the real terminal
+        self._tty.start()
 
     def tearDown(self) -> None:
+        self._tty.stop()
         os.chdir(self._cwd)
         for key, value in self._saved_env.items():
             if value is None:

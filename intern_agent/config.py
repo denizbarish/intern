@@ -24,6 +24,12 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
     "decay": {"half_life_days": 365},
     "distill": {"command": DEFAULT_LLM_COMMAND, "timeout_seconds": 300, "batch_size": 8},
     "detect": {"languages": ["en", "tr"]},
+    "promote": {"threshold": 2, "critical_threshold": 1,
+                "critical_categories": ["security", "data-loss", "outbound", "deploy"]},
+    "retire": {"days": 90},
+    # Set when Claude Code runs with CLAUDE_CONFIG_DIR pointing elsewhere; corrections are verified only
+    # against transcripts in ~/.claude or this folder.
+    "claude": {"config_dir": ""},
 }
 
 

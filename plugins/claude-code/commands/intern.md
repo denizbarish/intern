@@ -28,5 +28,6 @@ $ARGUMENTS
    If `intern` is not found, run the same arguments with `python3 -m intern_agent add`. If that fails too,
    tell the user to install it with `pip install intern-agent` and stop.
 4. Verify: the command prints `{"id": "L-...", ...}`. Run `intern show <id>` and check that the title and
-   "Instead" read as the user meant. If a field is wrong, `intern rm <id> --yes` and add it again.
-5. Reply in one line: the lesson id and its title.
+   "Instead" read as the user meant. If a field is wrong, add a corrected lesson and ask the user to run `intern rm <id>` in their terminal.
+5. Reply in two lines: the lesson id and its title, then: "Saved as untrusted because I wrote it; run
+   `intern approve <id>` in your terminal to keep it." Never run `intern approve` yourself.

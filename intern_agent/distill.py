@@ -9,7 +9,10 @@ Bookkeeping, all in the global store:
 - ``state.json``: byte offset and id of the last event read, when the last run failed, and how many
   answered runs each still undecided candidate has been through.
 - ``stats.jsonl``: one line per decided event (lesson, duplicate, rejected, invalid, gave-up); ``intern
-  stats`` reads the false positive rate of the correction regex from it.
+  stats`` reads the false positive rate of the correction regex from it. A duplicate is also a
+  ``violation`` of the lesson it joins (counters.py), with the rule draft the LLM offered, if any.
+After a run: lessons broken often enough get a rule proposal (lifecycle.py), the ``stats`` snapshots in
+lesson files are brought up to date, and soft lessons quiet for ``retire.days`` move to ``archive/``.
 An event is decided once: its id ends up in a lesson's evidence or in ``stats.jsonl``, so a run that dies
 halfway is safe to repeat. When the LLM command fails, the offset stays put and the events wait for the
 next run. A candidate the model keeps answering badly is given up after ``MAX_ATTEMPTS`` answered runs.
@@ -20,24 +23,19 @@ from __future__ import annotations
 import json
 import os
 import re
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
-from . import events, llm
+from . import counters, events, lifecycle, llm
 from .fsutil import append_line, read_json, write_json
+from .lock import Busy, locked
 from .lesson import Lesson, Scope, new_id
 from .redact import redact
 from .retrieve import search_text
 from .store import Store, all_lessons
 from .textsim import BM25
-
-try:
-    import fcntl
-except ImportError:  # Windows: no advisory locks; two runs can only duplicate work, never corrupt files
-    fcntl = None
 
 CANDIDATE_GATES = ("user-correction", "papercut", "manual")
 EXISTING_LIMIT = 100  # lessons listed by title in the prompt, most recently refreshed first
@@ -46,10 +44,6 @@ MAX_ATTEMPTS = 3
 FIELD_LIMITS = {"title": 120, "context": 400, "did": 400, "instead": 400, "why": 400, "do": 300, "dont": 300}
 PROMPT_PATH = Path(__file__).parent / "prompts" / "distill.md"
 _SINCE = re.compile(r"^(\d+)([dhw])$")
-
-
-class Busy(RuntimeError):
-    pass
 
 
 @dataclass
@@ -61,6 +55,8 @@ class Report:
     invalid: int = 0
     pending: int = 0  # left for the next run (LLM failed or skipped a candidate)
     gave_up: int = 0
+    proposed: List[str] = field(default_factory=list)  # rule ids proposed in this run
+    retired: List[str] = field(default_factory=list)
     error: str = ""
     prompt_tokens: int = 0  # dry run: estimated size of the prompts that would be sent
 
@@ -73,21 +69,6 @@ def parse_since(text: Optional[str]) -> Optional[timedelta]:
         raise ValueError("--since takes a number and d, h or w, e.g. 7d")
     number, unit = int(match.group(1)), match.group(2)
     return {"d": timedelta(days=number), "h": timedelta(hours=number), "w": timedelta(weeks=number)}[unit]
-
-
-@contextmanager
-def locked(home: Path) -> Iterator[None]:
-    home.mkdir(parents=True, exist_ok=True)
-    handle = (home / "distill.lock").open("a")
-    try:
-        if fcntl is not None:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise Busy("another distill is running") from None
-        yield
-    finally:
-        handle.close()  # closing releases the lock
 
 
 def _decided(store: Store, lessons: List[Tuple[str, Lesson]]) -> Set[str]:
@@ -118,14 +99,50 @@ def _outside(event: Dict[str, Any]) -> bool:
     return bool(isinstance(provenance, dict) and provenance.get("outside"))
 
 
+VERIFY_WINDOW = timedelta(minutes=2)
+
+
+def _parse_ts(value: Any) -> Optional[datetime]:
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def verify_later(event: Dict[str, Any]) -> bool:
+    """A correction the hook saw before its prompt reached the transcript: true when a human message
+    written within ``VERIFY_WINDOW`` of the event holds the same (masked, capped) text."""
+    from . import transcript
+
+    provenance = event.get("provenance") if isinstance(event.get("provenance"), dict) else {}
+    when = _parse_ts(event.get("ts"))
+    if event.get("gate") != "user-correction" or not provenance.get("transcript") or when is None:
+        return False
+    for text, stamp in transcript.human_messages(provenance["transcript"]):
+        sent = _parse_ts(stamp)
+        if sent is not None and abs(sent - when) <= VERIFY_WINDOW and \
+                events.clean(text).strip() == str(event.get("excerpt") or "").strip():
+            return True
+    return False
+
+
 def untrusted(event: Dict[str, Any]) -> bool:
     """A lesson from this event is not recalled until the user approves it (spec K7).
 
-    True when the turn read outside content, and for a papercut whose turn intern could not inspect:
-    the agent's own word that it read nothing outside is not enough.
+    Trust needs a source that is hard for the agent to forge. A user correction is trusted only when its
+    text is the last human message of this session's own transcript (``verified``, or found there now);
+    that is a defence layer, not a boundary, since an agent allowed to write ``~/.claude/projects`` could
+    write a transcript too (``intern doctor`` recommends denying that). A papercut or manual
+    note is trusted only when it was not written from inside an agent session, and a papercut also needs
+    its turn checked. Any turn that read outside content is untrusted.
     """
     provenance = event.get("provenance") if isinstance(event.get("provenance"), dict) else {}
     if provenance.get("outside"):
+        return True
+    if event.get("gate") == "user-correction":
+        return provenance.get("verified") is not True and not verify_later(event)
+    if provenance.get("agent"):
         return True
     return event.get("gate") == "papercut" and provenance.get("checked") is not True
 
@@ -197,7 +214,23 @@ def clean_lesson(data: Any) -> Optional[Dict[str, Any]]:
         out["scope"][key] = [item for item in cleaned if item][:10]
     project = scope.get("project")
     out["scope"]["project"] = one_line(project)[:120] if isinstance(project, str) and project.strip() else "*"
+    out["category"] = clean_category(data.get("category"))
     return out
+
+
+def clean_category(value: Any) -> str:
+    text = one_line(value).lower()[:24] if isinstance(value, str) else ""
+    return text if re.fullmatch(r"[a-z][a-z-]*", text) else ""
+
+
+def clean_rule(value: Any) -> Optional[Dict[str, str]]:
+    """A rule draft as the model gave it, only shaped and capped here; lifecycle.py validates it fully
+    (regex compile and backtracking probe) when the lesson is due for promotion."""
+    if not isinstance(value, dict):
+        return None
+    keys = ("kind", "tool", "pattern", "unless", "decision", "message", "text")
+    draft = {key: str(value[key])[:400] for key in keys if isinstance(value.get(key), str) and value[key]}
+    return draft if draft.get("kind") else None
 
 
 def _norm(title: str) -> str:
@@ -215,6 +248,8 @@ class Distiller:
         self.store, self.settings, self.runner = store, settings, runner
         self.lessons = all_lessons([store])
         self.today = date.today().isoformat()
+        self.violated: List[Lesson] = []
+        self.exposures = counters.Exposures(store.stats_path)
 
     # ---- writing -----------------------------------------------------------------------------------
     def _record(self, event: Dict[str, Any], outcome: str, lesson_id: Optional[str] = None,
@@ -240,22 +275,41 @@ class Distiller:
             scope["project"] = "*"  # the model may only narrow a lesson to the project it came from
         lesson = Lesson(id=self._unused_id(), title=fields["title"], source=[event["gate"]],
                         scope=Scope.from_dict(scope), evidence=[{"event": event["id"]}],
-                        untrusted=untrusted(event),
+                        untrusted=untrusted(event), category=fields.get("category") or "",
                         **{name: fields.get(name) or "" for name in FIELD_LIMITS if name != "title"})
         self.store.save(lesson)
         self.lessons.append((self.store.name, lesson))
         self._record(event, "lesson", lesson.id)
         return lesson
 
-    def _attach(self, event: Dict[str, Any], lesson: Lesson) -> None:
+    def _attach(self, event: Dict[str, Any], lesson: Lesson, rule: Optional[Dict[str, str]] = None,
+                category: str = "") -> None:
+        """The event repeats ``lesson``'s mistake: evidence, a ``duplicate`` row and a ``violation``.
+
+        The lesson is read again from disk first: a command may have changed it since the run started."""
+        lesson = self._reload(lesson)
         if not any(isinstance(e, dict) and e.get("event") == event["id"] for e in lesson.evidence):
             lesson.evidence.append({"event": event["id"]})
         if event.get("gate") not in lesson.source:
             lesson.source.append(event["gate"])
         if not _outside(event):
             lesson.refreshed = self.today  # outside content must not keep a lesson alive either
+        if category and not lesson.category:
+            lesson.category = category
         self.store.save(lesson)
         self._record(event, "duplicate", lesson.id)
+        session = event.get("session")
+        counters.record(self.store.stats_path, "violation", lesson=lesson.id, event=event["id"], session=session,
+                        exposed=self.exposures.before(lesson.id, session, event.get("ts")),
+                        untrusted=True if untrusted(event) else None, rule=rule)
+        self.violated.append(lesson)
+
+    def _reload(self, lesson: Lesson) -> Lesson:
+        fresh = self.store.get(lesson.id) if self.store.has(lesson.id) else None
+        if fresh is None:
+            return lesson
+        self.lessons = [(name, fresh if item.id == fresh.id else item) for name, item in self.lessons]
+        return fresh
 
     def _lesson(self, lesson_id: Any) -> Optional[Lesson]:
         return next((lesson for _, lesson in self.lessons if lesson.id == lesson_id), None)
@@ -270,7 +324,7 @@ class Distiller:
         index = BM25([search_text(l) for l in recent]) if recent else None
         blocks = []
         for number, event in enumerate(batch, start=1):
-            data = {key: event[key] for key in ("gate", "project", "excerpt", "agent_action", "tool", "paths",
+            data = {key: event[key] for key in ("gate", "project", "excerpt", "tool", "paths",
                                                 "signal", "target", "kind", "tried", "expected", "happened",
                                                 "fix", "workaround", "note", "title", "context", "did", "instead",
                                                 "why", "do", "dont") if event.get(key)}
@@ -281,7 +335,11 @@ class Distiller:
                                            for score, l in ranked[:SIMILAR] if score > 0]
             # "<" escaped as \u003c: the data can never close or forge an event tag.
             body = json.dumps(data, ensure_ascii=False, indent=1).replace("<", "\\u003c")
-            blocks.append(f'<event-{nonce} ref="c{number}">\n{body}\n</event-{nonce}>')
+            block = f'<event-{nonce} ref="c{number}">\n{body}\n</event-{nonce}>'
+            if event.get("agent_action"):
+                action = json.dumps(str(event["agent_action"]), ensure_ascii=False).replace("<", "\\u003c")
+                block += f'\n<agent-{nonce} ref="c{number}">\n{action}\n</agent-{nonce}>'
+            blocks.append(block)
         return _fill(PROMPT_PATH.read_text(encoding="utf-8"),
                      {"nonce": nonce, "existing": existing, "candidates": "\n".join(blocks)})
 
@@ -299,7 +357,7 @@ class Distiller:
             raise ValueError("duplicate_of must be a lesson id, a ref or null")
         existing = made.get(target) if target in made else self._lesson(target)
         if existing is not None:
-            self._attach(event, existing)
+            self._attach(event, existing, clean_rule(answer.get("rule")), clean_category(answer.get("category")))
             report.duplicates.append(existing.id)
             return
         fields = clean_lesson(answer.get("lesson"))
@@ -410,7 +468,25 @@ class Distiller:
                 self._save_state(state_path, state, attempts, left, answered, report, crashed=crashed,
                                  advance=not crashed and since is None, end=end, last_id=last_id)
         report.pending = report.pending if dry_run else len(left) - report.gave_up
+        if not dry_run:
+            self.after_run(report)
         return report
+
+    def after_run(self, report: Report) -> None:
+        """Promote, refresh the stats snapshots, retire. Every step reads stats.jsonl afresh."""
+        book = lifecycle.RuleBook(self.store.home)
+        counts = counters.tally(self.store.stats_path)
+        seen: Set[str] = set()
+        for lesson in self.violated:
+            if lesson.id in seen:
+                continue
+            seen.add(lesson.id)
+            rule = lifecycle.maybe_promote(book, self.store, lesson, counts.get(lesson.id), self.settings)
+            if rule is not None:
+                report.proposed.append(rule.id)
+        lifecycle.sync([self.store], counts)
+        days = int(self.settings["retire"]["days"])
+        report.retired = [lesson.id for _, lesson in lifecycle.retire([self.store], counts, days)]
 
     def _save_state(self, path: Path, state: Dict[str, Any], attempts: Dict[str, Any],
                     left: List[Dict[str, Any]], answered: Set[str], report: Report, crashed: bool,

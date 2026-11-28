@@ -15,7 +15,8 @@ from typing import Any, Iterator, Optional, Tuple
 from .fsutil import append_line
 from .redact import redact
 
-GATES = ("user-correction", "implicit-correction", "papercut", "review-finding", "deferred", "manual", "removed")
+GATES = ("user-correction", "implicit-correction", "papercut", "review-finding", "deferred", "manual", "removed",
+         "retired", "restored")
 MAX_TEXT = 500
 MAX_ITEM = 300
 MAX_ITEMS = 20
@@ -45,7 +46,7 @@ def clean(value: Any, limit: int = MAX_TEXT) -> Any:
 def append(path: Path, gate: str, **fields: Any) -> dict[str, Any]:
     if gate not in GATES:
         raise ValueError(f"gate must be one of {', '.join(GATES)}")
-    event: dict[str, Any] = {"id": new_id(), "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    event: dict[str, Any] = {"id": new_id(), "ts": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
                              "gate": gate}
     for key, value in fields.items():
         if value is None or value == "" or value == [] or key in event:

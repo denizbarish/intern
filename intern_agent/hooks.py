@@ -2,13 +2,19 @@
 
 - ``user-prompt`` (UserPromptSubmit): records a correction candidate when the prompt looks like one, then
   adds the lessons that match the prompt as ``additionalContext``.
-- ``pre-tool`` (PreToolUse): adds the lessons scoped to the tool about to run (``Bash:git push`` right
+- ``pre-tool`` (PreToolUse): entry.py runs the guard first (guard.py); when it asks or denies, the hook
+  ends there. Otherwise this adds the lessons scoped to the tool about to run (``Bash:git push`` right
   before the push).
 - ``stop`` (Stop): starts ``intern distill`` in the background when new candidates are waiting.
 
-A lesson is injected at most once per session (``sessions/<session_id>.jsonl``). Hooks never fail the
-session: the caller turns any error into one stderr line and exit 0. Inside a distill run
-(``INTERN_DISTILLING=1``) every hook is a no-op, because the ``claude -p`` that distill starts fires them.
+Each lesson put into context is written once to the global ``stats.jsonl`` as an ``exposure``
+(counters.py), and at most once per session (``sessions/<session_id>.jsonl``). When ``integrity.json``
+no longer matches the live state (integrity.py), recall leaves out project stores whose trust changed
+and shows only lessons a person approved or that came from a verified correction.
+
+Hooks never fail the session: the caller turns any error into one stderr line and exit 0. Inside a
+distill run (``INTERN_DISTILLING=1``) recall, capture and stop are no-ops, because the ``claude -p`` that
+distill starts fires them; the guard still runs.
 """
 from __future__ import annotations
 
@@ -22,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from . import capture, config, detect, events, retrieve, toolcache
+from . import capture, config, counters, detect, events, guard, integrity, retrieve, toolcache
 from .entry import HOOK_EVENTS as EVENTS
 from .fsutil import append_line
 from .store import Store, all_lessons, stores_for
@@ -58,11 +64,19 @@ def _recall(data: Dict[str, Any], query: retrieve.Query, settings: Dict[str, Dic
             tool_only: bool) -> str:
     home = config.global_home()
     stores = stores_for(Path(query.cwd))
+    trust_ok = integrity.trust_ok(home)
+    rules_ok = integrity.rules_ok(home, guard.state(home).get("active") or {})
+    if not trust_ok:
+        stores = [store for store in stores if store.name == "global"]
     if tool_only:
         for store in stores:  # the fast path in entry.py found a stale cache; make it fresh again
             if store.lessons_dir.exists() and toolcache.read(store.home) is None:
                 store.refresh_tools_cache()
     lessons = all_lessons(stores)
+    if not (trust_ok and rules_ok):
+        approved = integrity.approved(home)
+        lessons = [(name, lesson) for name, lesson in lessons
+                   if lesson.id in approved or lesson.source == ["user-correction"]]
     if tool_only and not any(lesson.scope.tools for _, lesson in lessons):
         return ""
     path = _session_path(home, data.get("session_id"))
@@ -73,6 +87,9 @@ def _recall(data: Dict[str, Any], query: retrieve.Query, settings: Dict[str, Dic
     if result.hits and path is not None:
         append_line(path, {"shown": [hit.lesson.id for hit in result.hits],
                            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+    if result.hits:
+        counters.record_exposures(Store(home, "global").stats_path, [hit.lesson.id for hit in result.hits],
+                                  data.get("session_id"), "pre-tool" if tool_only else "user-prompt")
     return result.text
 
 
@@ -88,7 +105,7 @@ def user_prompt(data: Dict[str, Any], settings: Dict[str, Dict[str, Any]]) -> st
     cwd = str(data.get("cwd") or os.getcwd())
     found = detect.detect(prompt, settings["detect"]["languages"])
     if found.candidate:
-        capture.correction(Store(config.global_home(), "global").events_path, prompt, found, data)
+        capture.correction(Store(config.global_home(), "global").events_path, prompt, found, data, settings=settings)
     query = retrieve.Query(prompt=prompt, cwd=cwd, project=capture.project_name(cwd))
     return _output("UserPromptSubmit", _recall(data, query, settings, tool_only=False))
 

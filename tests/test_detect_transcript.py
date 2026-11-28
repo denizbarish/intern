@@ -79,7 +79,7 @@ class TranscriptTest(unittest.TestCase):
         _write(self.path, [
             human("first"), assistant(tool_use("Read", file_path="old.py")),
             human("deploy it"),
-            assistant({"type": "thinking", "thinking": "x"}, tool_use("Bash", command="npm test | tail -5 && git push")),
+            assistant({"type": "thinking", "thinking": "x"}, tool_use("Bash", command="cat log | tail -5 && git status")),
             tool_result(),
             {"type": "user", "isMeta": True, "message": {"content": "meta"}},
             {"type": "user", "origin": {"kind": "task-notification"}, "message": {"content": "bg done"}},
@@ -88,7 +88,7 @@ class TranscriptTest(unittest.TestCase):
         turn = last_agent_turn(self.path)
         self.assertEqual(turn.tools, ["Bash", "Edit"])
         self.assertEqual(turn.paths, ["src/app.ts"])
-        self.assertIn("git push", turn.action)
+        self.assertIn("git status", turn.action)
         self.assertIn("said: Pushed.", turn.action)
         self.assertNotIn("old.py", turn.action)
         self.assertFalse(turn.outside)
@@ -151,13 +151,13 @@ class TranscriptTest(unittest.TestCase):
         self.assertTrue(is_outside("Bash", {"command": "curl -s https://example.com/x"}))
         self.assertTrue(is_outside("Bash", {"command": "gh issue view 12"}))
         self.assertTrue(is_outside("Bash", {"command": "gh pr view 3 --comments"}))
-        self.assertFalse(is_outside("Bash", {"command": "curl localhost:3000/health"}))
+        self.assertTrue(is_outside("Bash", {"command": "curl localhost:3000/health"}))  # curl is not local
         self.assertTrue(is_outside("Bash", {"command": "echo https://example.com"}))
         self.assertTrue(is_outside("Bash", {"command": "wget example.com/x"}))
         for command in ("git clone x", "git pull", "git fetch origin", "npx create-app", "pip install foo",
                         "gh api repos/a/b"):
             self.assertTrue(is_outside("Bash", {"command": command}), command)
-        for command in ("ls -la", "git push", "npm test | tail", "git status && git diff"):
+        for command in ("ls -la", "cat log | tail", "git status && git diff"):
             self.assertFalse(is_outside("Bash", {"command": command}), command)
         for name in ("Agent", "Task", "mcp__memory__read", "SomeNewTool"):
             self.assertTrue(is_outside(name, {}), name)

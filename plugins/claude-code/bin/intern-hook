@@ -1,7 +1,8 @@
 #!/bin/sh
 # Claude Code hook entry: runs `intern hook <event>`.
 # Uses `intern` from PATH, else `python3 -m intern_agent` (the package from pip, or this checkout).
-[ "${INTERN_DISTILLING:-}" = "1" ] && exit 0
+# Inside a distill run only the guard (pre-tool) runs; intern hook itself skips recall there.
+[ "${INTERN_DISTILLING:-}" = "1" ] && [ "${1:-}" != "pre-tool" ] && exit 0
 if command -v intern >/dev/null 2>&1; then
   exec intern hook "$@"
 fi

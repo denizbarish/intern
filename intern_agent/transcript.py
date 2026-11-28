@@ -32,11 +32,27 @@ LOCAL_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookRe
                "EnterPlanMode"}
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]{1,20}://\[?([^/\s:'\"\]]+)", re.I)
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
-# Bash commands that bring in content from outside, whatever the URL looks like.
-_REMOTE_COMMANDS = re.compile(
-    r"(?:^|[\s;&|(`])(?:git\s+(?:clone|pull|fetch)|npx|bunx|uvx|pipx\s+run|(?:pnpm|yarn)\s+dlx"
-    r"|pip3?\s+install|gh\s+(?:issue|pr)\s+view|gh\s+api)\b")
-_FETCHERS = re.compile(r"(?:^|[\s;&|(`])(?:curl|wget|http|https|xh|aria2c)\b")
+# Bash is fail-closed too: a command is local only when every segment (split at |, &&, ||, ;, & and
+# newlines) runs a program named here, found on PATH in a system folder under its own name (a copy or
+# link of curl named "cat" does not pass), with no option that runs other programs. Anything that runs
+# project code (make, npm run, pytest, python, node) counts as outside: that code can fetch anything.
+LOCAL_COMMANDS = {"ls", "cat", "head", "tail", "grep", "rg", "find", "sed", "awk", "wc", "sort", "uniq", "cut",
+                  "tr", "mkdir", "cp", "mv", "rm", "touch", "chmod", "diff", "jq", "tee", "stat", "basename",
+                  "dirname", "realpath", "date", "which", "du"}
+BUILTINS = {"cd", "echo", "printf", "pwd", "true", "false", "test", "[", "set", "export"}  # the shell's own
+SYSTEM_BIN = ("/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin")
+WRAPPERS = {"sudo", "time", "nice"}
+GIT_LOCAL = {"status", "diff", "log", "show", "add", "commit", "branch", "checkout", "switch", "rev-parse",
+             "ls-files", "blame", "restore", "reset", "merge", "rebase", "tag"}
+_FIND_RUNS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}
+_AWK_RUNS = re.compile(r"\bsystem\b|\bgetline\b|\|")
+_SED_RUNS = re.compile(r"(^|[;{}\n])\s*[0-9,$/]*[ewrRW]\b|/[gpIiMm0-9]*[ewW](\s|;|$)")
+READ_TOOLS = {"Read", "NotebookRead", "Grep", "Glob", "LS"}
+_FOREIGN_DIRS = {"node_modules", "vendor", ".venv", "venv", "site-packages", "dist-packages"}
+_SEPARATORS = {"|", "||", "&&", ";", "&", "|&", ";;"}
+_REDIRECTS = {">", ">>", "<", ">&", "<&", "&>", ">|", "<>", "&>>"}
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _PATH_KEYS = ("file_path", "path", "notebook_path")
 
 
@@ -133,25 +149,135 @@ def _short(value: Any, size: int) -> str:
     return text if len(text) <= size else text[: size - 3] + "..."
 
 
-def is_outside(name: str, tool_input: Any) -> bool:
-    """Did this tool call (maybe) read content from outside the user's machine and conversation?"""
+def _without_heredocs(command: str) -> Optional[str]:
+    """The command with here-document bodies removed (they are data), newlines turned into ``;``.
+    None when a here-document never ends."""
+    lines, out, waiting = command.split("\n"), [], []
+    for line in lines:
+        if waiting:
+            if line.strip() == waiting[0]:
+                waiting.pop(0)
+            continue
+        out.append(line)
+        waiting.extend(match.group(2) for match in _HEREDOC.finditer(line))
+    if waiting:
+        return None
+    return " ; ".join(_HEREDOC.sub(" ", line) for line in out)
+
+
+def _segments(command: str) -> Optional[List[List[str]]]:
+    """argv of every simple command in ``command``, or None when it does not parse."""
+    import shlex  # only Bash tool calls need it
+
+    text = _without_heredocs(command)
+    if text is None:
+        return None
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    segments: List[List[str]] = [[]]
+    skip_next = False
+    for word in words:
+        if skip_next:
+            skip_next = False
+            continue
+        if word in _SEPARATORS:
+            segments.append([])
+        elif word in _REDIRECTS or re.fullmatch(r"\d+[<>]+&?", word):
+            skip_next = True  # the file name after a redirection is not a command word
+        elif word in ("(", ")", "{", "}"):
+            return None  # subshells and groups: not worth reading closely; fail closed
+        else:
+            segments[-1].append(word)
+    return [segment for segment in segments if segment]
+
+
+def _system_program(word: str) -> bool:
+    """``word`` runs the real program of that name from a system folder."""
+    import shutil  # only Bash tool calls need it
+
+    if "/" in word:
+        return False  # a path chosen by the command: could be anything
+    found = shutil.which(word)
+    if not found or os.path.dirname(found) not in SYSTEM_BIN:
+        return False
+    return os.path.basename(os.path.realpath(found)) == word
+
+
+def _local_argv(argv: List[str]) -> bool:
+    words = list(argv)
+    while words and _ASSIGNMENT.match(words[0]):
+        words.pop(0)
+    while words and words[0] in WRAPPERS:
+        words.pop(0)
+        while words and (words[0].startswith("-") or words[0].isdigit()):
+            words.pop(0)
+    if not words:
+        return True  # only assignments
+    name, args = words[0], words[1:]
+    if name in BUILTINS:
+        return True
+    if name == "intern":
+        return True  # intern's own commands read only intern's files
+    if name not in LOCAL_COMMANDS and name != "git":
+        return False
+    if not _system_program(name):
+        return False
+    if name == "git":
+        if not args or args[0].startswith("-"):
+            return not args  # global options (-c, -C, --exec-path, ...) can run anything
+        if args[0] == "stash":
+            return args[1:2] == ["list"]
+        return args[0] in GIT_LOCAL
+    if name == "find":
+        return not _FIND_RUNS & set(args)
+    if name == "awk":
+        return not any(_AWK_RUNS.search(arg) for arg in args if not arg.startswith("-"))
+    if name == "sed":
+        return not any(_SED_RUNS.search(arg) for arg in args if not arg.startswith("-"))
+    return True
+
+
+def _foreign_path(value: str, cwd: Optional[str]) -> bool:
+    """A file outside the work tree, or in a folder of third-party code."""
+    parts = value.replace("\\", "/").split("/")
+    if _FOREIGN_DIRS & set(parts):
+        return True
+    if not cwd:
+        return value.startswith(("/", "~")) or ".." in parts
+    base = os.path.realpath(cwd)
+    target = os.path.realpath(os.path.join(cwd, os.path.expanduser(value)))
+    return not (target == base or target.startswith(base.rstrip("/") + "/")) or \
+        bool(_FOREIGN_DIRS & set(target.split("/")))
+
+
+def is_outside(name: str, tool_input: Any, cwd: Optional[str] = None) -> bool:
+    """Did this tool call (maybe) read content from outside the user's machine and conversation?
+
+    Fail closed: an unknown tool, an unknown program, a command that does not parse, command
+    substitution (``$(...)``, backticks, ``<(...)``), a non-local URL, or a read outside the work tree
+    (or inside third-party code such as ``node_modules``) all count as outside.
+    """
+    if name in READ_TOOLS:
+        values = [str(tool_input.get(k)) for k in _PATH_KEYS if tool_input.get(k)] if isinstance(tool_input, dict) else []
+        return any(_foreign_path(value, cwd) for value in values)
     if name in LOCAL_TOOLS:
         return False
     if name != "Bash":
         return True
     command = str(tool_input.get("command") or "") if isinstance(tool_input, dict) else str(tool_input or "")
-    if _REMOTE_COMMANDS.search(command):
+    if "$(" in command or "`" in command or "<(" in command or ">(" in command:
         return True
-    hosts = [host.lower() for host in _URL.findall(command)]
-    if any(host not in _LOCAL_HOSTS for host in hosts):
+    if any(host.lower() not in _LOCAL_HOSTS for host in _URL.findall(command)):
         return True
-    if hosts or not _FETCHERS.search(command):
-        return False
-    # curl or wget with a bare host ("curl example.com", "curl localhost:3000"): outside unless every
-    # host-like word is local. A word that only looks like a host (out.json) errs on the outside side.
-    bare = [re.split(r"[:/]", word.strip("'\""))[0].lower() for word in command.split() if not word.startswith("-")]
-    bare = [host for host in bare if "." in host or host in _LOCAL_HOSTS]
-    return not bare or any(host not in _LOCAL_HOSTS for host in bare)
+    segments = _segments(command)
+    if segments is None:
+        return True
+    return not all(_local_argv(argv) for argv in segments)
 
 
 def _describe(name: str, tool_input: Any) -> str:
@@ -172,7 +298,9 @@ def last_agent_turn(path: Path, turns: int = 1) -> AgentTurn:
     turn = AgentTurn()
     blocks: List[dict] = []  # tool_use and text blocks, newest first
     seen = 0
+    cwd: Optional[str] = None
     for record in _records_backwards(path):
+        cwd = cwd or (str(record["cwd"]) if isinstance(record.get("cwd"), str) else None)
         if is_human(record):
             if blocks:
                 seen += 1
@@ -195,36 +323,113 @@ def last_agent_turn(path: Path, turns: int = 1) -> AgentTurn:
                     value = tool_input.get(key)
                     if isinstance(value, str) and value and value not in turn.paths:
                         turn.paths.append(value)
-            turn.outside = turn.outside or is_outside(name, tool_input)
+            turn.outside = turn.outside or is_outside(name, tool_input, cwd)
         elif block.get("type") == "text" and str(block.get("text") or "").strip():
             turn.last_text = _short(block["text"], 200)
     return turn
 
 
-def read_turn(path: Optional[str], turns: int = 1) -> Optional[AgentTurn]:
-    """``last_agent_turn`` for a path from hook input; None when there is no readable transcript."""
+def projects_root() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+
+
+def safe_path(path: Optional[str]) -> Optional[Path]:
+    """``path`` resolved, when it is a file under ``<claude config>/projects`` after following symlinks;
+    else None. A transcript elsewhere could be any file the caller chose."""
     if not path:
         return None
     try:
-        return last_agent_turn(Path(path).expanduser(), turns)
+        resolved = Path(os.path.realpath(Path(path).expanduser()))
+        root = Path(os.path.realpath(projects_root()))
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return resolved if resolved.is_file() else None
+
+
+def read_turn(path: Optional[str], turns: int = 1) -> Optional[AgentTurn]:
+    """``last_agent_turn`` for a transcript under the projects folder; None when there is none to read."""
+    safe = safe_path(path)
+    if safe is None:
+        return None
+    try:
+        return last_agent_turn(safe, turns)
     except OSError:
         return None
 
 
+def human_text(record: dict) -> str:
+    content = _content(record)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def human_messages(path: Optional[str], limit: int = 20) -> List[tuple]:
+    """(text, timestamp) of the last ``limit`` human messages, newest first, from a safe transcript."""
+    safe = safe_path(path)
+    if safe is None:
+        return []
+    out: List[tuple] = []
+    try:
+        for record in _records_backwards(safe):
+            if is_human(record):
+                out.append((human_text(record), str(record.get("timestamp") or "")))
+                if len(out) >= limit:
+                    break
+    except OSError:
+        return []
+    return out
+
+
 _SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def _slug(cwd: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+
+
+def config_dir_expected(declared: str = "") -> bool:
+    """False when ``CLAUDE_CONFIG_DIR`` points somewhere other than ``~/.claude`` and intern's config does
+    not name that folder (``[claude] config_dir``): an agent could point it at transcripts it wrote."""
+    value = os.environ.get("CLAUDE_CONFIG_DIR")
+    if value is None:
+        return True
+    real = os.path.realpath(os.path.expanduser(value))
+    allowed = {os.path.realpath(os.path.expanduser("~/.claude"))}
+    if declared:
+        allowed.add(os.path.realpath(os.path.expanduser(declared)))
+    return real in allowed
+
+
+def session_transcript(transcript_path: Any, session_id: Any, cwd: Any, declared_config_dir: str = "") -> Optional[Path]:
+    """The hook's transcript, only when every independent clue agrees: the session id equals
+    ``CLAUDE_CODE_SESSION_ID`` (set by Claude Code in hook processes), the path is exactly
+    ``<config>/projects/<cwd slug>/<session>.jsonl`` (no symlink out), and the config folder is the
+    expected one. This is a defence layer, not proof: a process running as the user can write any file
+    there, which is why ``intern doctor`` asks for an Edit deny rule on the projects folder."""
+    if not isinstance(session_id, str) or not _SESSION.fullmatch(session_id) or not isinstance(cwd, str):
+        return None
+    if os.environ.get("CLAUDE_CODE_SESSION_ID") != session_id or not config_dir_expected(declared_config_dir):
+        return None
+    safe = safe_path(transcript_path if isinstance(transcript_path, str) else None)
+    expected = safe_path(str(projects_root() / _slug(cwd) / f"{session_id}.jsonl"))
+    return safe if safe is not None and safe == expected else None
 
 
 def find_transcript(session_id: Optional[str], cwd: Optional[str]) -> Optional[str]:
     """``<claude config>/projects/<cwd slug>/<session>.jsonl``, else any project folder holding that session."""
     if not session_id or not _SESSION.fullmatch(session_id):
         return None
-    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    base = projects_root()
     if cwd:
         direct = base / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / f"{session_id}.jsonl"
         if direct.is_file():
-            return str(direct)
+            return str(direct) if safe_path(str(direct)) else None
     try:
         found = next(base.glob(f"*/{session_id}.jsonl"), None)
     except OSError:
         return None
-    return str(found) if found else None
+    return str(found) if found and safe_path(str(found)) else None

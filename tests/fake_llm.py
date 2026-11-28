@@ -4,6 +4,7 @@ Modes: real (every candidate is a lesson), false (none is), mixed (c1 lesson, c2
 real), dup:<id> (every candidate duplicates lesson <id>), outside-check (lesson title says whether the
 event block was escaped), fail (exit 1), garbage (no JSON), partial (answers c1 only). The reply is wrapped
 in the `--output-format json` envelope unless FAKE_LLM_BARE is set. The prompt is saved to FAKE_LLM_DUMP.
+FAKE_LLM_RULE (JSON) and FAKE_LLM_CATEGORY are copied into every answer.
 """
 import json
 import os
@@ -47,6 +48,11 @@ for index, ref in enumerate(refs):
         continue
     else:
         answers.append({"ref": ref, "real": True, "duplicate_of": None, "lesson": lesson(ref)})
+for answer in answers:  # FAKE_LLM_RULE / FAKE_LLM_CATEGORY: added to every answer as given (JSON / text)
+    if os.environ.get("FAKE_LLM_RULE"):
+        answer["rule"] = json.loads(os.environ["FAKE_LLM_RULE"])
+    if os.environ.get("FAKE_LLM_CATEGORY"):
+        answer["category"] = os.environ["FAKE_LLM_CATEGORY"]
 reply = {"candidates": answers}
 if os.environ.get("FAKE_LLM_BARE"):
     print(json.dumps(reply))

@@ -1,4 +1,9 @@
-"""intern command line: lessons (add, list, show, rm), capture, distill, recall, hook, stats."""
+"""intern command line: lessons (add, list, show, rm), capture, distill, recall, hook, stats, rules
+(promote, rules, approve-rule, reject, disable-rule, guard), retire, restore, report, export, doctor.
+
+Commands that grant trust or change what is enforced (approve, trust, approve-rule, reject, disable-rule)
+ask a person on /dev/tty to type the id and refuse inside an agent session (agentenv.py); they record the
+new state in integrity.json. Commands that write lessons or rules hold the store lock (lock.py)."""
 from __future__ import annotations
 
 import argparse
@@ -7,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
-from . import __version__, capture, config, events, retrieve, trust
+from . import __version__, agentenv, capture, config, events, retrieve, trust
 from .entry import HOOK_EVENTS
 from .lesson import KINDS, Lesson, Scope, new_id
 from .redact import redact
@@ -17,6 +22,18 @@ from .store import Store, all_lessons, stores_for
 UNTRUSTED_HINT = ("This repository's .intern/ was not created by intern on this machine, so its lessons are not "
                   "recalled. Run `intern trust` here if you trust them.")
 GITIGNORE_HINT = "Project lessons are local. Add this line to .gitignore: .intern/"
+AGENT_HINT = ("Written from inside an agent session, so it is stored as untrusted and not recalled. "
+              "Run `intern approve {id}` in your own terminal to keep it.")
+
+
+def _person(what: str, question: str, token: str) -> Optional[int]:
+    """None when a person typed ``token`` on /dev/tty, else the exit code (2). There is no --yes: a flag
+    is something an agent can pass. See agentenv.py for why this is a speed bump, not a boundary."""
+    ok, why = agentenv.person_confirms(question, token)
+    if ok:
+        return None
+    print(f"intern: {what}: {why}", file=sys.stderr)
+    return 2
 
 
 def _stores(cwd: Optional[Path] = None) -> list:
@@ -64,9 +81,10 @@ def cmd_add(args: argparse.Namespace) -> int:
     scope = Scope(project=root.name if (args.project and root) else "*", tools=_split(args.tool),
                   paths=_split(args.path), intents=_split(args.intent))
     event = events.append(store.events_path, "manual", note=args.title, correction=args.instead,
-                          project=root.name if root else None)
+                          project=root.name if root else None, provenance={"agent": agentenv.in_agent()})
+    agent = agentenv.in_agent()
     lesson = Lesson(id=_unused_id(), title=redact(args.title), scope=scope, evidence=[{"event": event["id"]}],
-                    context=redact(args.context or ""), did=redact(args.did or ""),
+                    untrusted=agent, context=redact(args.context or ""), did=redact(args.did or ""),
                     instead=redact(args.instead or ""), why=redact(args.why or ""),
                     do=redact(args.do or ""), dont=redact(args.dont or ""))
     path = store.save(lesson)
@@ -78,6 +96,8 @@ def cmd_add(args: argparse.Namespace) -> int:
             print(GITIGNORE_HINT, file=sys.stderr)
     if not store.trusted:
         print(UNTRUSTED_HINT, file=sys.stderr)
+    if agent:
+        print(AGENT_HINT.format(id=lesson.id), file=sys.stderr)
     return 0
 
 
@@ -136,7 +156,10 @@ def cmd_rm(args: argparse.Namespace) -> int:
             print("kept")
             return 1
     store.remove(args.id)
-    print(f"removed {args.id}")
+    from . import lifecycle
+
+    closed = lifecycle.close_rules_for(_book(), args.id)
+    print(f"removed {args.id}" + (f"; turned off its rules {', '.join(r.id for r in closed)}" if closed else ""))
     return 0
 
 
@@ -153,8 +176,6 @@ def _stdin_json() -> dict:
 
 def cmd_capture(args: argparse.Namespace) -> int:
     data = _stdin_json()
-    if args.session:
-        data["session"] = args.session
     settings = config.load()
     event = capture.capture(Store(config.global_home(), "global").events_path, args.gate, data,
                             settings["detect"]["languages"])
@@ -181,6 +202,10 @@ def cmd_distill(args: argparse.Namespace) -> int:
               f"{report.pending} pending")
         if args.dry_run and report.prompt_tokens:
             print(f"LLM prompt size: about {report.prompt_tokens} tokens")
+        if report.proposed:
+            print(f"proposed rules: {', '.join(report.proposed)} (see `intern rules`; you approve or reject them)")
+        if report.retired:
+            print(f"retired: {', '.join(report.retired)} (`intern restore <id>` brings one back)")
     if report.error:
         print(f"intern: distill failed, events kept for the next run: {report.error}", file=sys.stderr)
         return 1
@@ -249,6 +274,9 @@ def cmd_trust(args: argparse.Namespace) -> int:
     if root is None:
         print("intern: trust needs a git repository", file=sys.stderr)
         return 2
+    refused = _person("trust", f"Recall the lessons in {root}/.intern?", root.name)
+    if refused is not None:
+        return refused
     added = trust.add(config.global_home(), root)
     print(f"{'trusted' if added else 'already trusted'}: {root}")
     return 0
@@ -262,10 +290,189 @@ def cmd_approve(args: argparse.Namespace) -> int:
     if not lesson.untrusted:
         print(f"{lesson.id} is already trusted")
         return 0
+    refused = _person("approve", f"Recall {lesson.id} ({lesson.title})?", lesson.id)
+    if refused is not None:
+        return refused
+    from . import integrity
+
+    lesson = store.get(lesson.id) or lesson
     lesson.untrusted = False
     store.save(lesson)
+    integrity.record(config.global_home(), approved=[lesson.id])
     print(f"approved {lesson.id}: it will be recalled when it applies")
     return 0
+
+
+# ---- rules, retirement, report, export (stage 2) ----------------------------------------------------
+def _book():
+    from .rules import RuleBook
+
+    return RuleBook(config.global_home())
+
+
+def _stats_path() -> Path:
+    return Store(config.global_home(), "global").stats_path
+
+
+def _rule(rule_id: str):
+    rule = _book().get(rule_id)
+    if rule is None:
+        print(f"intern: no rule {rule_id}", file=sys.stderr)
+    return rule
+
+
+def cmd_promote(args: argparse.Namespace) -> int:
+    from . import lifecycle
+    from .rules import validate_draft
+
+    store, lesson = _find(args.id, args.store)
+    if lesson is None:
+        print(f"intern: no lesson {args.id}", file=sys.stderr)
+        return 1
+    if lesson.untrusted or not store.trusted:
+        print(f"intern: {lesson.id} is untrusted; run `intern approve {lesson.id}` first", file=sys.stderr)
+        return 2
+    book = _book()
+    open_rules = [r for r in book.for_lesson(lesson.id) if r.status in ("proposed", "active")]
+    if open_rules:
+        print(f"intern: {lesson.id} already has rule {open_rules[0].id} ({open_rules[0].status})", file=sys.stderr)
+        return 1
+    kind = args.kind or ("hook-check" if args.pattern else "instruction")
+    draft = validate_draft({"kind": kind, "tool": args.tool, "pattern": args.pattern, "unless": args.unless,
+                            "decision": args.decision, "message": args.message or lesson.title,
+                            "text": args.text or (lesson.title if kind != "hook-check" else "")})
+    if draft.get("warning"):
+        print(f"intern: warning: {draft.pop('warning')}", file=sys.stderr)
+    rule = lifecycle.propose(book, store, lesson, draft, "manual")
+    print(f"proposed {rule.id} for {lesson.id}: {rule.summary()}")
+    print(f"Approve it in your own terminal: intern approve-rule {rule.id}")
+    return 0
+
+
+def cmd_rules(args: argparse.Namespace) -> int:
+    from . import counters
+
+    rules = [r for r in _book().all() if args.all or r.status in ("proposed", "active")]
+    hits = counters.rule_hits(_stats_path())
+    if args.json:
+        print(json.dumps([dict(r.__dict__, hits=hits.get(r.id, 0)) for r in rules], ensure_ascii=False))
+        return 0
+    for rule in rules:
+        print(f"{rule.id}  {rule.status:9s} {rule.kind:11s} {rule.lesson}  {rule.summary()}  hits {hits.get(rule.id, 0)}")
+    if not rules:
+        print("no rules")
+    if any(r.status == "proposed" for r in rules):
+        print("Approve or reject in your own terminal: intern approve-rule <id> | intern reject <id>",
+              file=sys.stderr)
+    return 0
+
+
+def _change_rule(args: argparse.Namespace, status: str, verb: str) -> int:
+    from . import lifecycle
+
+    rule = _rule(args.id)
+    if rule is None:
+        return 1
+    refused = _person(f"{verb} a rule", f"{verb.capitalize()} {rule.id}: {rule.summary()}", rule.id)
+    if refused is not None:
+        return refused
+    lifecycle.set_status(_book(), _stores(), rule, status)
+    print(f"{status} {rule.id} (lesson {rule.lesson})")
+    return 0
+
+
+def cmd_approve_rule(args: argparse.Namespace) -> int:
+    return _change_rule(args, "active", "approve")
+
+
+def cmd_reject(args: argparse.Namespace) -> int:
+    return _change_rule(args, "rejected", "reject")
+
+
+def cmd_disable_rule(args: argparse.Namespace) -> int:
+    return _change_rule(args, "disabled", "disable")
+
+
+def cmd_guard(args: argparse.Namespace) -> int:
+    from . import guard
+
+    rule = _rule(args.test)
+    if rule is None:
+        return 1
+    if rule.kind != "hook-check":
+        print(f"{rule.id} is a {rule.kind} rule; only hook-check rules are checked by guard")
+        return 1
+    entry = rule.cache_entry()
+    tool = args.tool or (rule.tool if rule.tool != "*" else "Bash")
+    tool_input = {"command": args.text} if guard.shell_tool(tool) else {"file_path": args.text}
+    if guard.matches(entry, tool, tool_input):
+        print(f"{rule.decision}: {guard.reason(entry)}" + ("" if rule.runs else f" (rule is {rule.status})"))
+        return 0
+    plain = guard.matches(dict(entry, unless=""), tool, tool_input)
+    print("unless matched" if rule.unless and plain else "no match")
+    return 1
+
+
+def cmd_retire(args: argparse.Namespace) -> int:
+    from . import counters, lifecycle
+
+    days = int(config.load()["retire"]["days"])
+    done = lifecycle.retire(_stores(), counters.tally(_stats_path()), days, dry_run=args.dry_run)
+    verb = "would retire" if args.dry_run else "retired"
+    for store, lesson in done:
+        print(f"{verb} {lesson.id}  {store.name}  {lesson.title}")
+    if not done:
+        print(f"nothing to retire (soft lessons shown at least once and unbroken for {days} days)")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    from . import lifecycle
+
+    found = lifecycle.restore(_stores(), args.id)
+    if found is None:
+        print(f"intern: no archived lesson {args.id}", file=sys.stderr)
+        return 1
+    print(f"restored {args.id} to {found[0].name}")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    from . import lifecycle, report
+    from .distill import parse_since
+
+    data = report.build(_stores(), _book(), _stats_path(), lifecycle.since_cutoff(parse_since(args.since)))
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+    else:
+        sys.stdout.write(report.render(data, markdown=args.markdown))
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    from . import counters, export
+
+    if not args.agents_md:
+        print("intern: export needs --agents-md", file=sys.stderr)
+        return 2
+    text = export.block(_stores(), _book(), counters.tally(_stats_path()))
+    if not args.write:
+        sys.stdout.write(text)
+        return 0
+    changed = export.write(Path(args.write).expanduser(), text)
+    print(f"{'updated' if changed else 'unchanged'}: {args.write}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from . import doctor
+
+    problems, notes, add = doctor.check(Path.cwd())
+    if args.json:
+        print(json.dumps({"problems": problems, "notes": notes, "add": add}, ensure_ascii=False))
+    else:
+        sys.stdout.write(doctor.render(problems, notes, add, Path.cwd()))
+    return 1 if problems else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -307,7 +514,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     cap = sub.add_parser("capture", help="record an event from stdin JSON (hooks, the agent, scripts)")
     cap.add_argument("--gate", required=True, choices=capture.CAPTURE_GATES)
-    cap.add_argument("--session", help="Claude Code session id (default: $CLAUDE_CODE_SESSION_ID)")
     cap.add_argument("--json", action="store_true", help="print the stored event")
     cap.set_defaults(func=cmd_capture)
 
@@ -338,12 +544,78 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("stats", help="event counts, distill outcomes, false positive rate, lessons")
     st.add_argument("--json", action="store_true")
     st.set_defaults(func=cmd_stats)
+
+    pr = sub.add_parser("promote", help="propose a binding rule for a lesson (a person approves it)")
+    pr.add_argument("id")
+    pr.add_argument("--store", choices=("global", "project"))
+    pr.add_argument("--kind", choices=("hook-check", "instruction", "lint", "test", "skill-patch"))
+    pr.add_argument("--tool", default="Bash", help="tool the hook check applies to (default Bash, * for any)")
+    pr.add_argument("--pattern", help="regex matched against the tool input (Bash command, file path and text)")
+    pr.add_argument("--unless", help="regex that lets a matching call through")
+    pr.add_argument("--decision", choices=("ask", "deny"), default="ask")
+    pr.add_argument("--message", help="what the agent is told (default: the lesson title)")
+    pr.add_argument("--text", help="the line for instruction, lint, test or skill-patch rules")
+    pr.set_defaults(func=cmd_promote)
+
+    rl = sub.add_parser("rules", help="list proposed and active rules")
+    rl.add_argument("--all", action="store_true", help="also disabled and rejected rules")
+    rl.add_argument("--json", action="store_true")
+    rl.set_defaults(func=cmd_rules)
+
+    for name, func, text in (("approve-rule", cmd_approve_rule, "turn a proposed rule on (you type its id)"),
+                             ("reject", cmd_reject, "turn a rule proposal down; it is not proposed again"),
+                             ("disable-rule", cmd_disable_rule, "turn an active rule off")):
+        cmd = sub.add_parser(name, help=text)
+        cmd.add_argument("id")
+        cmd.set_defaults(func=func)
+
+    gd = sub.add_parser("guard", help="try a hook-check rule against a command or text")
+    gd.add_argument("--test", required=True, metavar="RULE_ID")
+    gd.add_argument("--tool", help="tool name to test as (default: the rule's tool)")
+    gd.add_argument("text")
+    gd.set_defaults(func=cmd_guard)
+
+    rt = sub.add_parser("retire", help="archive soft lessons shown at least once and unbroken for retire.days")
+    rt.add_argument("--dry-run", action="store_true")
+    rt.set_defaults(func=cmd_retire)
+
+    rs = sub.add_parser("restore", help="bring a lesson back from archive/")
+    rs.add_argument("id")
+    rs.set_defaults(func=cmd_restore)
+
+    rp = sub.add_parser("report", help="exposures, violations, compliance and rule proposals per lesson")
+    rp.add_argument("--since", help="only facts newer than this, e.g. 30d")
+    rp.add_argument("--json", action="store_true")
+    rp.add_argument("--markdown", action="store_true")
+    rp.set_defaults(func=cmd_report)
+
+    dr = sub.add_parser("doctor", help="check the Claude Code settings that protect intern, and intern's state")
+    dr.add_argument("--json", action="store_true")
+    dr.set_defaults(func=cmd_doctor)
+
+    ex = sub.add_parser("export", help="a managed block of rules and lessons for AGENTS.md or CLAUDE.md")
+    ex.add_argument("--agents-md", action="store_true", help="print the block (the only format for now)")
+    ex.add_argument("--write", metavar="PATH", help="put the block into this file, replacing an earlier one")
+    ex.set_defaults(func=cmd_export)
     return parser
+
+
+WRITERS = {"add", "rm", "approve", "trust", "promote", "approve-rule", "reject", "disable-rule", "retire",
+           "restore"}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command in WRITERS and not getattr(args, "dry_run", False):
+            from .lock import Busy, locked
+
+            try:
+                with locked(config.global_home(), wait=10.0):
+                    return args.func(args)
+            except Busy as exc:
+                print(f"intern: {exc}", file=sys.stderr)
+                return 1
         return args.func(args)
     except ValueError as exc:
         print(f"intern: {exc}", file=sys.stderr)

@@ -59,6 +59,7 @@ class Lesson:
     exposures: int = 0
     violations: int = 0
     untrusted: bool = False  # born in a turn that read outside content (spec K7): never recalled
+    category: str = ""  # security, data-loss, outbound, deploy or another word; lowers the promotion bar
     notes: str = ""  # free text before the first label, kept as written
     context: str = ""
     did: str = ""
@@ -100,6 +101,8 @@ class Lesson:
         }
         if self.untrusted:
             meta["untrusted"] = True
+        if self.category:
+            meta["category"] = self.category
         return frontmatter.dumps(meta, self.body())
 
     @classmethod
@@ -126,7 +129,7 @@ class Lesson:
             source=[str(item) for item in source], scope=Scope.from_dict(meta.get("scope")),
             evidence=list(meta.get("evidence") or []), created=str(meta.get("created") or date.today().isoformat()),
             refreshed=str(meta.get("refreshed") or ""), exposures=exposures, violations=violations,
-            untrusted=meta.get("untrusted") is True,
+            untrusted=meta.get("untrusted") is True, category=str(meta.get("category") or ""),
         )
         for name, value in _parse_body(body).items():
             setattr(lesson, name, value)

@@ -44,4 +44,7 @@ def add(home: Path, root: Path) -> bool:
     if key in current:
         return False
     write_json(home / NAME, {"roots": current + [key]})
+    from . import integrity  # here: hooks import this module and never change trust
+
+    integrity.record(home)
     return True

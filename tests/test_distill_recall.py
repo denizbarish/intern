@@ -3,13 +3,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import sys
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
-from intern_agent import config, distill, events, retrieve
+from intern_agent import capture, config, detect, distill, events, retrieve
 from intern_agent.lesson import Lesson, Scope
 from intern_agent.store import Store, all_lessons
 from helpers import TempHome
@@ -22,7 +23,8 @@ class StageOneCase(TempHome):
         super().setUp()
         self.store = Store(self.home, "global")
         self._saved = {k: os.environ.get(k) for k in ("INTERN_LLM_CMD", "FAKE_LLM_MODE", "FAKE_LLM_DUMP",
-                                                      "FAKE_LLM_BARE", "INTERN_DISTILLING")}
+                                                      "FAKE_LLM_BARE", "INTERN_DISTILLING", "FAKE_LLM_RULE",
+                                                      "FAKE_LLM_CATEGORY")}
         os.environ["INTERN_LLM_CMD"] = f'"{sys.executable}" "{FAKE}"'
         os.environ.pop("INTERN_DISTILLING", None)
 
@@ -45,18 +47,44 @@ class StageOneCase(TempHome):
         self.store.save(lesson)
         return lesson
 
+    def hook_correction(self, text: str = "no, that's wrong", earlier: tuple = (), **extra) -> dict:
+        """A correction as the prompt hook records it: the prompt is the last human message of a real
+        transcript under CLAUDE_CONFIG_DIR/projects, so the event is verified."""
+        session = "s-" + os.urandom(4).hex()
+        folder = self.claude / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.work))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{session}.jsonl"
+        records = [{"type": "user", "origin": {"kind": "human"}, "message": {"content": "push it"}},
+                   {"type": "assistant", "message": {"content": list(earlier) or [
+                       {"type": "tool_use", "name": "Bash", "input": {"command": "git status"}}]}},
+                   {"type": "user", "origin": {"kind": "human"}, "message": {"content": text}}]
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        data = dict({"prompt": text, "session_id": session, "transcript_path": str(path), "cwd": str(self.work)},
+                    **extra)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}):  # as in a hook process
+            return capture.correction(self.store.events_path, text, detect.detect(text, ["en", "tr"]), data)
+
     def distill(self, mode: str, *argv: str) -> tuple:
         os.environ["FAKE_LLM_MODE"] = mode
         return self.run_cli("distill", "--json", *argv)
 
 
 class CaptureTest(StageOneCase):
+    def test_cli_correction_is_never_verified(self) -> None:
+        event = self.capture("user-correction", {"prompt": "no, that's wrong", "session_id": "s1",
+                                                 "transcript_path": "/etc/passwd"})
+        self.assertEqual(event["provenance"], {"outside": False, "checked": False, "verified": False})
+        self.assertNotIn("session", event)  # stdin's session is ignored on the command line
+        self.distill("real")
+        [(_, lesson)] = all_lessons([self.store])
+        self.assertTrue(lesson.untrusted)
+
     def test_papercut_validates_and_masks(self) -> None:
         event = self.capture("papercut", {"target": "gh pr create", "kind": "broken-flag",
                                           "happened": "unknown flag, token ghp_" + "a" * 36, "tool": "Bash"})
         self.assertEqual(event["gate"], "papercut")
         self.assertNotIn("ghp_", event["happened"])
-        self.assertEqual(event["provenance"], {"outside": False, "checked": False})
+        self.assertEqual(event["provenance"], {"outside": False, "checked": False, "agent": False})
         with mock.patch("sys.stdin", io.StringIO('{"target": "x", "kind": "nope", "happened": "y"}')):
             code, _, err = self.run_cli("capture", "--gate", "papercut")
         self.assertEqual(code, 2)
@@ -65,25 +93,20 @@ class CaptureTest(StageOneCase):
             self.assertEqual(self.run_cli("capture", "--gate", "manual")[0], 2)
 
     def test_user_correction_reads_transcript(self) -> None:
-        transcript = self.root / "t.jsonl"
-        transcript.write_text("\n".join(json.dumps(r) for r in [
-            {"type": "user", "origin": {"kind": "human"}, "message": {"content": "push it"}},
-            {"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "name": "WebFetch", "input": {"url": "https://example.com"}},
-                {"type": "tool_use", "name": "Bash", "input": {"command": "git push --force"}}]}},
-        ]) + "\n", encoding="utf-8")
-        event = self.capture("user-correction", {"prompt": "no, I told you never force push",
-                                                 "transcript_path": str(transcript), "session_id": "s1"})
+        event = self.hook_correction("no, I told you never force push", earlier=(
+            {"type": "tool_use", "name": "WebFetch", "input": {"url": "https://example.com"}},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "git push --force"}}))
         self.assertIn("en:told-you", event["signal"])
         self.assertIn("git push --force", event["agent_action"])
         self.assertEqual(event["tool"], "Bash")
-        self.assertEqual(event["session"], "s1")
+        self.assertTrue(event["session"].startswith("s-"))
         self.assertTrue(event["provenance"]["outside"])
+        self.assertTrue(event["provenance"]["verified"])
 
 
 class DistillTest(StageOneCase):
     def correction(self, text: str = "no, that's wrong", **extra) -> dict:
-        return self.capture("user-correction", dict({"prompt": text}, **extra))
+        return self.hook_correction(text, **extra)
 
     def test_real_candidates_become_lessons_once(self) -> None:
         self.correction()
@@ -209,7 +232,7 @@ class DistillTest(StageOneCase):
         with distill.locked(self.home):
             code, _, err = self.run_cli("distill")
         self.assertEqual(code, 0)
-        self.assertIn("another distill", err)
+        self.assertIn("another intern process", err)
 
     def test_bare_reply_without_envelope(self) -> None:
         os.environ["FAKE_LLM_BARE"] = "1"
@@ -270,8 +293,8 @@ class RecallTest(StageOneCase):
         self.assertEqual(len(result.hits), 3)
         self.assertNotIn("L-000006", self.ids(result))
         self.assertLessEqual(retrieve.estimate_tokens(result.text), 600)
-        tight = self.query(prompt="deploy now", settings=self.settings(token_budget=60))
-        self.assertLessEqual(retrieve.estimate_tokens(tight.text), 60)
+        tight = self.query(prompt="deploy now", settings=self.settings(token_budget=45))
+        self.assertLessEqual(retrieve.estimate_tokens(tight.text), 45)
         self.assertEqual(len(tight.hits), 1)
         self.assertAlmostEqual(retrieve.time_weight(old, 365), 0.25, places=2)
 

@@ -14,14 +14,15 @@ import os
 from pathlib import Path
 from typing import Iterable, Optional, Set
 
-from .fsutil import atomic_write
+from .fsutil import write_stamped
 
 NAME = "tools.cache"
 
 
-def write(home: Path, tools: Iterable[str]) -> None:
+def write(home: Path, tools: Iterable[str], stamp: float = 0.0) -> None:
+    """``stamp``: the newest lesson mtime seen before the lessons were read (fsutil.max_mtime)."""
     names = sorted({str(t).split(":", 1)[0].strip() for t in tools if str(t).strip()})
-    atomic_write(home / NAME, json.dumps(names))
+    write_stamped(home / NAME, json.dumps(names), stamp)
 
 
 def read(home: Path) -> Optional[Set[str]]:

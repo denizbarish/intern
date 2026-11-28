@@ -1,16 +1,16 @@
 ---
 name: lessons
-description: Record your own friction as a papercut with `intern capture --gate papercut` when a tool, flag, doc, skill or instruction does not work as expected (a rejected flag, a command that fails but exits 0, conflicting instructions, the same error three rounds in a row, a step that depends on one machine). Also use it when intern lessons appear in your context, and when the user asks to save something "as a rule" or "as a lesson".
+description: Record your own friction as a papercut with `intern capture --gate papercut` when a tool, flag, doc, skill or instruction does not work as expected (a rejected flag, a command that fails but exits 0, conflicting instructions, the same error three rounds in a row, a step that depends on one machine). Also use it when intern lessons appear in your context, when an intern rule asks about or blocks a tool call, when intern proposes a rule, and when the user asks to save something "as a rule" or "as a lesson".
 ---
 
 # intern
 
 intern keeps lessons from past mistakes and shows the ones that apply. Its hooks already capture the
-user's corrections and recall lessons on their own; this skill covers the three things only you can do.
+user's corrections and recall lessons on their own; this skill covers what only you can do.
 
 ## 1. A lesson appears in your context
 
-Hook context that starts with `intern: lessons from past corrections` lists lessons as
+Hook context that starts with `Past lessons from your user's corrections` lists lessons as
 `- [L-id] title` with `Instead`, `Do` and `Don't` lines.
 
 1. Before acting, check whether each lesson applies to what you are about to do. It applies when its
@@ -46,9 +46,10 @@ that only works on one machine. Record the friction, not the user's correction (
    ```
 
    `target`, `kind` and `happened` are required. With `fix` or `workaround` filled in, the papercut becomes
-   a lesson at the next distill without an LLM call. intern checks this session's transcript itself (it
-   finds it through `CLAUDE_CODE_SESSION_ID`); when it cannot, the lesson waits as untrusted until the
-   user runs `intern approve <id>`. Your `outside` value can only make a lesson less trusted, never more.
+   a lesson at the next distill without an LLM call. You wrote it, so the lesson waits as untrusted until
+   the user runs `intern approve <id>` in their own terminal; intern also reads this session's transcript
+   itself to see whether the turn read outside content. Your `outside` value can only make a lesson less
+   trusted, never more.
 5. Verify: the command prints an event id (`E-...`). Do not mention it to the user unless asked.
 
 ## 3. The user says "save this as a rule" or "remember this"
@@ -56,10 +57,38 @@ that only works on one machine. Record the friction, not the user's correction (
 1. Write the lesson from what the user said and what went wrong: a title that is the rule, `--instead`,
    and `--did`, `--why`, `--do`, `--dont`, `--tool`, `--path`, `--intent` where they apply.
 2. Run `intern add '<title>' --instead '<instead>' ... --json`, single-quoting every value.
-3. Verify with `intern show <id>` that it reads as the user meant, then tell them the id.
+3. Verify with `intern show <id>` that it reads as the user meant, then tell them the id. A lesson you add
+   from this session is stored as untrusted: tell the user to run `intern approve <id>` in their own
+   terminal to keep it.
+4. If the user wants it enforced, propose a rule (section 4).
 
-Binding rules (hook checks, lint rules) arrive in a later intern release. For now every lesson is a soft
-lesson; say so if the user asked for something that must be enforced.
+## 4. Rules: proposals, asks and blocks
+
+A lesson broken again and again becomes a rule proposal. A rule is binding: an active `hook-check` rule
+makes the PreToolUse hook ask the user or deny the call, with a reason that starts `intern rule R-...`.
+
+- **A tool call is asked about or denied with `intern rule R-...`.** Do not retry the same call in another
+  form to get past it. Read the message, change the approach to what the lesson says, or ask the user. If
+  the rule looks wrong, tell the user its id; they can test it with `intern guard --test <id> '<command>'`
+  and turn it off with `intern disable-rule <id>`.
+- **A rule is proposed** (`intern distill` prints `proposed`, `intern rules` lists `proposed`, or the user
+  asks to make a lesson binding). Show the user the rule in one line (`intern rules` gives it) and the two
+  commands, and leave the decision to them:
+
+  ```
+  intern approve-rule R-xxxxxx    # turn it on
+  intern reject R-xxxxxx          # turn it down; it is not proposed again
+  ```
+
+  Never run `approve-rule`, `reject`, `disable-rule`, `approve`, `trust` or `rm` yourself: the guard
+  denies them, they ask a person to type the id on the terminal, and a rule only counts when a person
+  chose it. Never edit or write files under `~/.intern`, `.intern/` or `~/.claude/projects`.
+- **You propose one** when the user asks for enforcement: `intern promote <lesson-id> --tool Bash
+  --pattern '<regex on the command>' [--unless '<regex>'] --decision ask --message '<one sentence>'`, or
+  `--kind instruction --text '<one line>'` when no tool call can be checked. Keep the regex short; intern
+  rejects patterns that backtrack badly. Then present it as above.
+
+Verify: after a proposal, your reply names the rule id and both commands, and you ran neither.
 
 ## When something fails
 
@@ -71,3 +100,6 @@ lesson; say so if the user asked for something that must be enforced.
 | `intern: stdin is not JSON` | Quoting broke the JSON | Use the `<<'JSON'` heredoc exactly as above |
 | `intern add` exits 2 with `--project needs a git repository` | Not inside a repository | Drop `--project`; the lesson goes to the global store |
 | A recalled lesson is wrong | Bad distill or outdated | Tell the user the id; they decide on `intern rm` |
+| `run this yourself in a separate terminal` (deny or exit 2) | You ran a command that grants trust, changes a rule or writes intern's files | Stop; give the user the exact command to run |
+| `intern state changed outside intern; run intern doctor` (ask) | Rule, trust or integrity files were edited by hand | Tell the user to run `intern doctor`; do not edit the files |
+| `intern promote` exits 2 with `backtracking` or `does not compile` | The regex is unsafe or broken | Write a simpler pattern without nested quantifiers |
