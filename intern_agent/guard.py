@@ -92,8 +92,9 @@ def protected_file(home: Path, path: str, cwd: str) -> bool:
     config = _config_dir()
     if _under(target, os.path.realpath(home)):
         return True
-    if _under(target, os.path.join(config, "projects")) and target.endswith(".jsonl"):
-        return True  # session transcripts; the memory notes kept next to them stay writable
+    projects = os.path.join(config, "projects")
+    if _under(target.lower(), projects.lower()) and not _memory_note(target, projects):
+        return True  # transcripts and tool output; only the memory notes kept next to them stay writable
     if os.path.dirname(target) == config and os.path.basename(target).startswith("settings") \
             and target.endswith(".json"):
         return True
@@ -126,8 +127,8 @@ def installed_paths() -> List[str]:
 def _markers(home: Path) -> List[str]:
     config = _config_dir()
     return [str(home), os.path.realpath(home), "~/.intern", "$INTERN_HOME", "${INTERN_HOME}", ".intern/",
-            "rules.cache", "tools.cache", "trusted_projects.json", "integrity.json",
-            ".claude/settings", os.path.join(config, "settings"),
+            "rules.cache", "tools.cache", "trusted_projects.json", "integrity.json", ".claude/projects",
+            ".claude/settings", os.path.join(config, "projects"), os.path.join(config, "settings"),
             ".codex/sessions", ".codex/hooks.json", ".codex/config.toml", os.path.join(_codex_home(), "sessions"),
             "$CODEX_HOME", ".claude/plugins", os.path.join(config, "plugins"), *installed_paths()]
 
@@ -223,11 +224,39 @@ def _subcommand(argv: List[str], start: int) -> str:
     return rest[0] if rest else ""
 
 
+_MEMORY_PATH = re.compile(r"[^\s'\"<>|;&]*/\.claude/projects/[^/\s'\"]+/memory/[^\s'\"<>|;&]*")
+
+
+_CODE_PATH = re.compile(r"(?:~|/)[^\s'\"(),;]{2,}")
+
+
+def _safe_protected(home: Path, path: str, cwd: str) -> bool:
+    try:
+        return protected_file(home, path, cwd)
+    except (OSError, ValueError):
+        return False
+
+
+def _memory_note(target: str, projects: str) -> bool:
+    """``target`` (a real path) is a Claude Code memory note: <config>/projects/<project>/memory/..."""
+    rest = os.path.relpath(target, projects).split(os.sep)
+    return len(rest) >= 3 and rest[1] == "memory" and ".." not in rest
+
+
+def _without_memory_paths(command: str) -> str:
+    """The command with memory-note paths taken out, so naming one does not count as naming intern's
+    state. A path with .. in it is kept: it may climb out of the memory folder."""
+    return _MEMORY_PATH.sub(lambda m: "" if ".." not in m.group(0) else m.group(0), command)
+
+
 def _protected_word(home: Path, word: str, cwd: str, markers: List[str]) -> bool:
+    if _MEMORY_PATH.fullmatch(word.strip("'\"")) and ".." not in word:
+        try:  # a memory note: allowed only when its real path (links followed) is one
+            return protected_file(home, word.strip("'\""), cwd)
+        except (OSError, ValueError):
+            return True
     if any(marker in word for marker in markers):
         return True
-    if ".claude/projects/" in word and word.rstrip("'\"").endswith(".jsonl"):
-        return True  # a transcript named by the default path, whatever CLAUDE_CONFIG_DIR says
     if not word or word.startswith("-") or "=" in word[:1]:
         return False
     try:
@@ -256,9 +285,12 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
         command = re.sub(r"\$'((?:[^'\\]|\\.)*)'",
                          lambda m: "'" + _ansi_c(m.group(1)).replace("'", "'\\''") + "'", command)
     mentions_intern = bool(_INTERN.search(command))
-    names_state = any(marker in command for marker in markers)
-    # transcripts live in <config>/projects next to memory notes, so a path there is decided file by file
-    mentions_state = names_state or ("projects" in command and ".jsonl" in command)
+    # memory notes live in <config>/projects next to transcripts: a command that only names a memory note
+    # does not name intern's state, everything else under projects/ does
+    scrubbed = _without_memory_paths(command)
+    names_state = any(marker in scrubbed for marker in markers)
+    # a path spelled another way (a /var link, a relative path) is still checked word by word
+    mentions_state = names_state or "projects" in scrubbed
     if not (mentions_intern or mentions_state):
         return None
     parts = _shell_parts(command)
@@ -295,8 +327,9 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
                 return env  # intern started under a pseudo-terminal the agent controls
             if any(re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", code) for word in _TRUST_COMMANDS):
                 return trust
-        if any(marker in code for marker in markers):
-            return state  # inline code that names intern's files: assume it writes them
+        if any(marker in _without_memory_paths(code) for marker in markers) or \
+                any(_safe_protected(home, m.group(0), cwd) for m in _CODE_PATH.finditer(code)):
+            return state  # inline code that names intern's files or a protected path: assume it writes them  # inline code that names intern's files: assume it writes them
     if names_state and _HEREDOC_RE.search(command):
         return state  # text fed on stdin (a script, a patch) that names intern's files
     pending: List[Optional[Tuple[str, str]]] = []
@@ -314,13 +347,20 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
         if re.search(r"\$\(|`|<\(", command):
             pending.append(("ask", "intern is named inside a command substitution intern cannot follow; "
                                    "a person decides"))
+    here = cwd
     for argv, targets in parts:
-        if any(_protected_word(home, target, cwd, markers) for target in targets):
+        if argv and argv[0] in ("cd", "pushd") and len(argv) > 1:
+            here = os.path.join(here, os.path.expanduser(argv[-1]))  # later relative paths start here
+            if _protected_word(home, argv[-1], cwd, markers) or protected_file(home, here, cwd):
+                pending.append(("ask", "the command works inside a folder intern protects; a person decides"))
+            continue
+        cwd_now = here
+        if any(_protected_word(home, target, cwd_now, markers) for target in targets):
             return state  # deny outranks anything pending
         program = os.path.basename(argv[0]) if argv else ""
         writes = program in _WRITERS or (program == "sed" and any(w.startswith("-") and "i" in w.lstrip("-")[:1]
                                                                    or w.startswith("--in-place") for w in argv[1:]))
-        if writes and any(_protected_word(home, word, cwd, markers) for word in argv[1:] if not word.startswith("-")):
+        if writes and any(_protected_word(home, word, cwd_now, markers) for word in argv[1:] if not word.startswith("-")):
             return state  # deny outranks anything pending
     return strictest(pending)
 

@@ -98,3 +98,11 @@ This list is meant to be complete. If you find one that is not here, please open
 
 Open a GitHub issue for anything on this page; for something exploitable that is not listed, use a
 private security advisory on the repository.
+
+## Transcripts and memory notes
+
+Claude Code keeps session transcripts and its memory notes in the same folder (`~/.claude/projects/<project>/`).
+Permission deny rules win over allow rules, so a deny on the whole folder cannot leave `memory/` writable.
+`intern doctor` therefore asks for `Edit(~/.claude/projects/**/*.jsonl)`: the transcripts, not the notes.
+intern's own guard protects the whole folder except `<project>/memory/`, checked on the real path (links
+followed), and follows `cd` inside one command; like every guard check it is a speed bump, not a boundary.

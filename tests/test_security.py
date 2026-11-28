@@ -258,6 +258,16 @@ class BuiltinGuardTest(Stage2Case):
         self.assertEqual(self.pre_tool(f"cat >> {memory} <<'EOF'\nnote\nEOF")[1], "")
         transcript = self.claude / "projects" / "-Users-me" / "s.jsonl"
         self.assertEqual(self.decision(self.pre_tool(f"echo x >> {transcript}")[1]), "deny")
+        folder = self.claude / "projects" / "-Users-me"
+        for command in (f"cd {folder} && cp x .", f"python3 -c 'open(\"{folder}/s.jsonl\",\"a\")'",
+                        f"cat > {folder}/tool-results/x.txt <<'EOF'\nx\nEOF",
+                        f"echo x >> {folder}/memory/../s.jsonl"):
+            self.assertIn(self.decision(self.pre_tool(command)[1]), ("deny", "ask"), command)
+        link = self.claude / "projects" / "-Users-me" / "memory" / "link.md"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(transcript)
+        self.assertEqual(self.decision(self.pre_tool(tool="Write", file_path=str(link), content="x")[1]), "deny")
+        self.assertEqual(self.decision(self.pre_tool(f"echo x >> {link}")[1]), "deny")
 
     def test_shell_mcp_tools_get_the_same_protection(self) -> None:
         out = self.pre_tool(tool="mcp__box__exec", command="intern approve L-aaaaaa")[1]
