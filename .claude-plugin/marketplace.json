@@ -1,0 +1,15 @@
+{
+  "name": "intern",
+  "description": "intern: lessons a coding agent learns from its own mistakes.",
+  "owner": {
+    "name": "denizbarish",
+    "url": "https://github.com/denizbarish"
+  },
+  "plugins": [
+    {
+      "name": "intern",
+      "source": "./plugins/claude-code",
+      "description": "Lessons a coding agent learns from its own mistakes, recalled when they apply."
+    }
+  ]
+}

@@ -21,12 +21,22 @@ class TempHome(unittest.TestCase):
         self.work = self.root / "work"
         self.work.mkdir()
         self._env = os.environ.get("INTERN_HOME")
+        self._saved_env = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID")}
         self._cwd = os.getcwd()
         os.environ["INTERN_HOME"] = str(self.home)
+        # Never read the real ~/.claude: transcripts are looked up under a temporary config dir.
+        self.claude = self.root / "claude"
+        os.environ["CLAUDE_CONFIG_DIR"] = str(self.claude)
+        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
         os.chdir(self.work)
 
     def tearDown(self) -> None:
         os.chdir(self._cwd)
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         if self._env is None:
             os.environ.pop("INTERN_HOME", None)
         else:

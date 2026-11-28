@@ -1,0 +1,17 @@
+#!/bin/sh
+# Claude Code hook entry: runs `intern hook <event>`.
+# Uses `intern` from PATH, else `python3 -m intern_agent` (the package from pip, or this checkout).
+[ "${INTERN_DISTILLING:-}" = "1" ] && exit 0
+if command -v intern >/dev/null 2>&1; then
+  exec intern hook "$@"
+fi
+checkout=$(cd "$(dirname "$0")/../../.." 2>/dev/null && pwd)
+if [ -n "$checkout" ] && [ -f "$checkout/intern_agent/__init__.py" ]; then
+  PYTHONPATH="$checkout${PYTHONPATH:+:$PYTHONPATH}"
+  export PYTHONPATH
+fi
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -m intern_agent hook "$@"
+fi
+echo "intern: not installed; run: pip install intern-agent" >&2
+exit 0

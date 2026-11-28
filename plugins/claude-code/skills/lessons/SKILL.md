@@ -1,0 +1,73 @@
+---
+name: lessons
+description: Record your own friction as a papercut with `intern capture --gate papercut` when a tool, flag, doc, skill or instruction does not work as expected (a rejected flag, a command that fails but exits 0, conflicting instructions, the same error three rounds in a row, a step that depends on one machine). Also use it when intern lessons appear in your context, and when the user asks to save something "as a rule" or "as a lesson".
+---
+
+# intern
+
+intern keeps lessons from past mistakes and shows the ones that apply. Its hooks already capture the
+user's corrections and recall lessons on their own; this skill covers the three things only you can do.
+
+## 1. A lesson appears in your context
+
+Hook context that starts with `intern: lessons from past corrections` lists lessons as
+`- [L-id] title` with `Instead`, `Do` and `Don't` lines.
+
+1. Before acting, check whether each lesson applies to what you are about to do. It applies when its
+   title or `Instead` line concerns the files, tool or kind of work in front of you.
+2. If it applies, follow `Instead` and `Do`, and avoid `Don't`. The user's current instruction wins over a
+   lesson; when they conflict, follow the user and say which lesson you set aside.
+3. If a lesson is plainly wrong or outdated, keep working and tell the user its id so they can remove it
+   (`intern rm <id>`). Do not delete lessons yourself.
+
+Verify: your next action matches the lesson's `Instead`, or your reply names the lesson you set aside.
+
+## 2. Record a papercut
+
+Record one when something meant to help you did not work as it says: a flag the tool rejects though its
+help lists it, a command that fails but exits 0, a query that should match and returns nothing, a skill
+step that does not hold, two instructions that conflict, the same error three rounds in a row, a step
+that only works on one machine. Record the friction, not the user's correction (the hooks catch those).
+
+1. Fix or work around the problem first, so you know what worked.
+2. Pick `kind`: `broken-flag`, `wrong-doc`, `silent-error`, `instruction-conflict`, `missing-step`,
+   `env-dependency`, `flaky`, `slow-or-costly` or `other`.
+3. Set `outside` to `true` if, in this task, you read web pages, mail, issue or pull request text, or other
+   content from outside the user and their machine. Lessons from such turns are never recalled.
+4. Run, with one JSON object on stdin:
+
+   ```sh
+   intern capture --gate papercut <<'JSON'
+   {"target": "gh pr create", "kind": "broken-flag",
+    "tried": "gh pr create --fill-first", "expected": "a PR titled from the first commit",
+    "happened": "unknown flag --fill-first on gh 2.40", "fix": "use --fill and edit the title",
+    "workaround": "", "tool": "Bash", "paths": [], "outside": false}
+   JSON
+   ```
+
+   `target`, `kind` and `happened` are required. With `fix` or `workaround` filled in, the papercut becomes
+   a lesson at the next distill without an LLM call. intern checks this session's transcript itself (it
+   finds it through `CLAUDE_CODE_SESSION_ID`); when it cannot, the lesson waits as untrusted until the
+   user runs `intern approve <id>`. Your `outside` value can only make a lesson less trusted, never more.
+5. Verify: the command prints an event id (`E-...`). Do not mention it to the user unless asked.
+
+## 3. The user says "save this as a rule" or "remember this"
+
+1. Write the lesson from what the user said and what went wrong: a title that is the rule, `--instead`,
+   and `--did`, `--why`, `--do`, `--dont`, `--tool`, `--path`, `--intent` where they apply.
+2. Run `intern add '<title>' --instead '<instead>' ... --json`, single-quoting every value.
+3. Verify with `intern show <id>` that it reads as the user meant, then tell them the id.
+
+Binding rules (hook checks, lint rules) arrive in a later intern release. For now every lesson is a soft
+lesson; say so if the user asked for something that must be enforced.
+
+## When something fails
+
+| Symptom | Cause | Recovery |
+|---|---|---|
+| `intern: command not found` | The CLI is not on PATH | Run the same arguments with `python3 -m intern_agent`; if that fails, ask the user to `pip install intern-agent` |
+| `intern: papercut needs ...` | A required field is empty | Fill `target`, `kind` and `happened` and run again |
+| `intern: kind must be one of ...` | Unknown `kind` | Pick the closest kind from the list, or `other` |
+| `intern: stdin is not JSON` | Quoting broke the JSON | Use the `<<'JSON'` heredoc exactly as above |
+| `intern add` exits 2 with `--project needs a git repository` | Not inside a repository | Drop `--project`; the lesson goes to the global store |
+| A recalled lesson is wrong | Bad distill or outdated | Tell the user the id; they decide on `intern rm` |

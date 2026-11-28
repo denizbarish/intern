@@ -1,0 +1,27 @@
+{
+  "description": "intern: capture corrections, recall lessons before prompts and tool calls, distill at the end of a turn",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/intern-hook", "args": ["user-prompt"], "timeout": 10}
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/intern-hook", "args": ["pre-tool"], "timeout": 10}
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/bin/intern-hook", "args": ["stop"], "timeout": 10}
+        ]
+      }
+    ]
+  }
+}

@@ -1,4 +1,4 @@
-"""intern command line. Stage 0: add, list, show, rm."""
+"""intern command line: lessons (add, list, show, rm), capture, distill, recall, hook, stats."""
 from __future__ import annotations
 
 import argparse
@@ -7,20 +7,20 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
-from . import __version__, config, events
+from . import __version__, capture, config, events, retrieve, trust
+from .entry import HOOK_EVENTS
 from .lesson import KINDS, Lesson, Scope, new_id
 from .redact import redact
-from .store import Store
+from .store import Store, all_lessons, stores_for
 
+
+UNTRUSTED_HINT = ("This repository's .intern/ was not created by intern on this machine, so its lessons are not "
+                  "recalled. Run `intern trust` here if you trust them.")
 GITIGNORE_HINT = "Project lessons are local. Add this line to .gitignore: .intern/"
 
 
 def _stores(cwd: Optional[Path] = None) -> list:
-    stores = [Store(config.global_home(), "global")]
-    project = config.project_home(cwd)
-    if project is not None and project.exists():
-        stores.append(Store(project, "project"))
-    return stores
+    return stores_for(cwd, include_untrusted=True)
 
 
 def _find(lesson_id: str, store_name: Optional[str] = None) -> tuple:
@@ -55,7 +55,9 @@ def cmd_add(args: argparse.Namespace) -> int:
             print("intern: --project needs a git repository", file=sys.stderr)
             return 2
         created = not home.exists()
-        store = Store(home, "project")
+        if created:
+            trust.add(config.global_home(), home.parent)  # intern made this store, so it may read it
+        store = Store(home, "project", trust.is_trusted(config.global_home(), home.parent))
     else:
         created, store = False, Store(config.global_home(), "global")
     root = config.project_root()
@@ -74,6 +76,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         print(f"{lesson.id}  {store.name}  {path}")
         if created:
             print(GITIGNORE_HINT, file=sys.stderr)
+    if not store.trusted:
+        print(UNTRUSTED_HINT, file=sys.stderr)
     return 0
 
 
@@ -84,14 +88,16 @@ def cmd_list(args: argparse.Namespace) -> int:
             if error:
                 errors.append(f"{store.name}: {error}")
             elif args.kind is None or lesson.kind == args.kind:
-                rows.append((store.name, lesson))
+                rows.append((store, lesson))
     if args.json:
-        print(json.dumps([{"id": l.id, "store": s, "kind": l.kind, "title": l.title, "scope": l.scope.to_dict(),
-                           "exposures": l.exposures, "violations": l.violations} for s, l in rows],
-                         ensure_ascii=False))
+        print(json.dumps([{"id": l.id, "store": s.name, "trusted": s.trusted and not l.untrusted, "kind": l.kind,
+                           "title": l.title, "scope": l.scope.to_dict(), "exposures": l.exposures,
+                           "violations": l.violations} for s, l in rows], ensure_ascii=False))
     else:
-        for store_name, lesson in rows:
-            print(f"{lesson.id}  {lesson.kind:13s} {store_name:7s} {lesson.title}")
+        for store, lesson in rows:
+            mark = "" if store.trusted else "  (untrusted project store)"
+            mark += "  (untrusted: intern approve to recall it)" if lesson.untrusted else ""
+            print(f"{lesson.id}  {lesson.kind:13s} {store.name:7s} {lesson.title}{mark}")
         if not rows:
             print("no lessons")
     for error in errors:
@@ -134,6 +140,134 @@ def cmd_rm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _stdin_json() -> dict:
+    text = sys.stdin.read()
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except ValueError as exc:
+        raise ValueError(f"stdin is not JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError("stdin must hold a JSON object")
+    return data
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    data = _stdin_json()
+    if args.session:
+        data["session"] = args.session
+    settings = config.load()
+    event = capture.capture(Store(config.global_home(), "global").events_path, args.gate, data,
+                            settings["detect"]["languages"])
+    print(json.dumps(event, ensure_ascii=False) if args.json else event["id"])
+    return 0
+
+
+def cmd_distill(args: argparse.Namespace) -> int:
+    from . import distill  # not at the top: it loads the LLM runner, which no other command needs
+
+    since = distill.parse_since(args.since)
+    store = Store(config.global_home(), "global")
+    try:
+        report = distill.distill(store, config.load(), since=since, dry_run=args.dry_run)
+    except distill.Busy as exc:
+        print(f"intern: {exc}", file=sys.stderr)
+        return 0
+    if args.json:
+        print(json.dumps(report.__dict__, ensure_ascii=False))
+    else:
+        verb = "would write" if args.dry_run else "wrote"
+        print(f"{report.candidates} candidates: {verb} {len(report.lessons)} lessons, "
+              f"{len(report.duplicates)} duplicates, {report.rejected} rejected, {report.invalid} invalid, "
+              f"{report.pending} pending")
+        if args.dry_run and report.prompt_tokens:
+            print(f"LLM prompt size: about {report.prompt_tokens} tokens")
+    if report.error:
+        print(f"intern: distill failed, events kept for the next run: {report.error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_recall(args: argparse.Namespace) -> int:
+    data = _stdin_json()
+    cwd = str(data.get("cwd") or Path.cwd())
+    files = data.get("files") if isinstance(data.get("files"), list) else []
+    query = retrieve.Query(prompt=str(data.get("prompt") or ""), cwd=cwd, tool=data.get("tool") or None,
+                           tool_input=data.get("tool_input"), files=[str(f) for f in files],
+                           project=capture.project_name(cwd))
+    result = retrieve.recall(all_lessons(stores_for(Path(cwd))), query, config.load(), tool_only=args.tool_only)
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False))
+    else:
+        if result.text:
+            print(result.text)
+        for lesson_id in result.suspect:
+            print(f"intern: suspect {lesson_id}: a cited file or line is gone", file=sys.stderr)
+    return 0
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    from .entry import hook
+
+    return hook(args.event)
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    store = Store(config.global_home(), "global")
+    gates: dict = {}
+    for event in events.read(store.events_path):
+        gates[event.get("gate")] = gates.get(event.get("gate"), 0) + 1
+    outcomes: dict = {}
+    for row in events.read(store.stats_path):
+        if row.get("type") == "distill":
+            per_gate = outcomes.setdefault(row.get("gate"), {})
+            per_gate[row.get("outcome")] = per_gate.get(row.get("outcome"), 0) + 1
+    corrections = outcomes.get("user-correction", {})
+    decided = sum(corrections.values())
+    rate = round(corrections.get("rejected", 0) / decided, 3) if decided else None
+    lessons = all_lessons(_stores())
+    by_store: dict = {}
+    for name, lesson in lessons:
+        by_store[name] = by_store.get(name, 0) + 1
+    data = {"events": gates, "distill": outcomes, "false_positive_rate": rate,
+            "lessons": {"total": len(lessons), "by_store": by_store,
+                        "untrusted": sum(1 for _, l in lessons if l.untrusted)}}
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+        return 0
+    print("events: " + (", ".join(f"{g} {n}" for g, n in sorted(gates.items(), key=lambda i: str(i[0]))) or "none"))
+    for gate, counts in sorted(outcomes.items(), key=lambda i: str(i[0])):
+        print(f"distill {gate}: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    if rate is not None:
+        print(f"correction false positive rate: {rate:.0%} of {decided} candidates")
+    print(f"lessons: {len(lessons)} ({', '.join(f'{k} {v}' for k, v in sorted(by_store.items())) or 'none'}), "
+          f"untrusted {data['lessons']['untrusted']}")
+    return 0
+
+
+def cmd_trust(args: argparse.Namespace) -> int:
+    root = config.find_root(Path(args.path).expanduser() if args.path else Path.cwd())
+    if root is None:
+        print("intern: trust needs a git repository", file=sys.stderr)
+        return 2
+    added = trust.add(config.global_home(), root)
+    print(f"{'trusted' if added else 'already trusted'}: {root}")
+    return 0
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    store, lesson = _find(args.id, args.store)
+    if lesson is None:
+        print(f"intern: no lesson {args.id}", file=sys.stderr)
+        return 1
+    if not lesson.untrusted:
+        print(f"{lesson.id} is already trusted")
+        return 0
+    lesson.untrusted = False
+    store.save(lesson)
+    print(f"approved {lesson.id}: it will be recalled when it applies")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="intern", description="Lessons a coding agent learns from its mistakes.")
     parser.add_argument("--version", action="version", version=f"intern {__version__}")
@@ -170,6 +304,40 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("--store", choices=("global", "project"))
     rm.add_argument("--yes", action="store_true", help="do not ask")
     rm.set_defaults(func=cmd_rm)
+
+    cap = sub.add_parser("capture", help="record an event from stdin JSON (hooks, the agent, scripts)")
+    cap.add_argument("--gate", required=True, choices=capture.CAPTURE_GATES)
+    cap.add_argument("--session", help="Claude Code session id (default: $CLAUDE_CODE_SESSION_ID)")
+    cap.add_argument("--json", action="store_true", help="print the stored event")
+    cap.set_defaults(func=cmd_capture)
+
+    dis = sub.add_parser("distill", help="turn new events into lessons (calls the configured LLM command)")
+    dis.add_argument("--since", help="only events newer than this, e.g. 7d, 12h, 2w")
+    dis.add_argument("--dry-run", action="store_true", help="show what would happen; no LLM call, no writes")
+    dis.add_argument("--json", action="store_true")
+    dis.set_defaults(func=cmd_distill)
+
+    rec = sub.add_parser("recall", help="lessons for stdin JSON {prompt, cwd, tool, tool_input, files}")
+    rec.add_argument("--tool-only", action="store_true", help="only lessons scoped to the given tool")
+    rec.add_argument("--json", action="store_true")
+    rec.set_defaults(func=cmd_recall)
+
+    hk = sub.add_parser("hook", help="Claude Code hook entry point (reads the hook JSON on stdin)")
+    hk.add_argument("event", choices=HOOK_EVENTS)
+    hk.set_defaults(func=cmd_hook)
+
+    tr = sub.add_parser("trust", help="recall lessons from this repository's .intern/ (you vouch for them)")
+    tr.add_argument("path", nargs="?", help="a folder inside the repository (default: here)")
+    tr.set_defaults(func=cmd_trust)
+
+    ap = sub.add_parser("approve", help="mark an untrusted lesson as yours, so it can be recalled")
+    ap.add_argument("id")
+    ap.add_argument("--store", choices=("global", "project"))
+    ap.set_defaults(func=cmd_approve)
+
+    st = sub.add_parser("stats", help="event counts, distill outcomes, false positive rate, lessons")
+    st.add_argument("--json", action="store_true")
+    st.set_defaults(func=cmd_stats)
     return parser
 
 

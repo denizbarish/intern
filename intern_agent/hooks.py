@@ -1,0 +1,161 @@
+"""Claude Code adapter: what ``intern hook <event>`` does with a hook's JSON input.
+
+- ``user-prompt`` (UserPromptSubmit): records a correction candidate when the prompt looks like one, then
+  adds the lessons that match the prompt as ``additionalContext``.
+- ``pre-tool`` (PreToolUse): adds the lessons scoped to the tool about to run (``Bash:git push`` right
+  before the push).
+- ``stop`` (Stop): starts ``intern distill`` in the background when new candidates are waiting.
+
+A lesson is injected at most once per session (``sessions/<session_id>.jsonl``). Hooks never fail the
+session: the caller turns any error into one stderr line and exit 0. Inside a distill run
+(``INTERN_DISTILLING=1``) every hook is a no-op, because the ``claude -p`` that distill starts fires them.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from . import capture, config, detect, events, retrieve, toolcache
+from .entry import HOOK_EVENTS as EVENTS
+from .fsutil import append_line
+from .store import Store, all_lessons, stores_for
+SESSION_TTL = timedelta(days=7)
+RETRY_AFTER = timedelta(hours=1)  # after a failed distill, Stop waits this long before trying again
+LOG_LIMIT = 1024 * 1024
+_SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
+def _settings() -> Dict[str, Dict[str, Any]]:
+    try:
+        return config.load()
+    except ValueError as exc:
+        print(f"intern: {exc}; using defaults", file=sys.stderr)
+        return copy.deepcopy(config.DEFAULTS)
+
+
+def _session_path(home: Path, session_id: Any) -> Optional[Path]:
+    if not isinstance(session_id, str) or not _SESSION_ID.fullmatch(session_id) or session_id.startswith("."):
+        return None
+    return home / "sessions" / f"{session_id}.jsonl"
+
+
+def shown_in_session(path: Optional[Path]) -> List[str]:
+    """Lesson ids already injected in this session. The file is append-only JSONL, so two hooks of one
+    session running at once (a prompt and a tool call) both keep what they wrote."""
+    if path is None:
+        return []
+    return [str(i) for row in events.read(path) for i in (row.get("shown") or []) if isinstance(row, dict)]
+
+
+def _recall(data: Dict[str, Any], query: retrieve.Query, settings: Dict[str, Dict[str, Any]],
+            tool_only: bool) -> str:
+    home = config.global_home()
+    stores = stores_for(Path(query.cwd))
+    if tool_only:
+        for store in stores:  # the fast path in entry.py found a stale cache; make it fresh again
+            if store.lessons_dir.exists() and toolcache.read(store.home) is None:
+                store.refresh_tools_cache()
+    lessons = all_lessons(stores)
+    if tool_only and not any(lesson.scope.tools for _, lesson in lessons):
+        return ""
+    path = _session_path(home, data.get("session_id"))
+    shown = shown_in_session(path)
+    result = retrieve.recall(lessons, query, settings, tool_only=tool_only, skip=shown)
+    if result.suspect:
+        print(f"intern: skipped lessons with stale citations: {', '.join(result.suspect)}", file=sys.stderr)
+    if result.hits and path is not None:
+        append_line(path, {"shown": [hit.lesson.id for hit in result.hits],
+                           "ts": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+    return result.text
+
+
+def _output(event_name: str, text: str) -> str:
+    if not text:
+        return ""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}},
+                      ensure_ascii=False)
+
+
+def user_prompt(data: Dict[str, Any], settings: Dict[str, Dict[str, Any]]) -> str:
+    prompt = str(data.get("prompt") or "")
+    cwd = str(data.get("cwd") or os.getcwd())
+    found = detect.detect(prompt, settings["detect"]["languages"])
+    if found.candidate:
+        capture.correction(Store(config.global_home(), "global").events_path, prompt, found, data)
+    query = retrieve.Query(prompt=prompt, cwd=cwd, project=capture.project_name(cwd))
+    return _output("UserPromptSubmit", _recall(data, query, settings, tool_only=False))
+
+
+def pre_tool(data: Dict[str, Any], settings: Dict[str, Dict[str, Any]]) -> str:
+    cwd = str(data.get("cwd") or os.getcwd())
+    query = retrieve.Query(cwd=cwd, tool=str(data.get("tool_name") or ""), tool_input=data.get("tool_input"),
+                           project=capture.project_name(cwd))
+    return _output("PreToolUse", _recall(data, query, settings, tool_only=True))
+
+
+def spawn_distill(home: Path) -> None:
+    """Start ``intern distill`` detached from the hook: the hook returns at once, the run goes on alone."""
+    import subprocess  # only Stop needs it
+
+    log = home / "distill.log"
+    home.mkdir(parents=True, exist_ok=True)
+    restart = log.exists() and log.stat().st_size > LOG_LIMIT
+    # The log quotes model errors and event text: owner-only, like every other intern file.
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if restart else os.O_APPEND), 0o600)
+    try:
+        os.chmod(log, 0o600)
+        subprocess.Popen([sys.executable, "-m", "intern_agent", "distill"], cwd=str(home),
+                         env=dict(os.environ, INTERN_DISTILLING="1"), stdin=subprocess.DEVNULL,
+                         stdout=fd, stderr=fd, start_new_session=True, close_fds=True)
+    finally:
+        os.close(fd)
+
+
+def _clean_sessions(home: Path) -> None:
+    folder = home / "sessions"
+    if not folder.is_dir():
+        return
+    cutoff = time.time() - SESSION_TTL.total_seconds()
+    for path in [*folder.glob("*.jsonl"), *folder.glob("*.json")]:
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass
+
+
+def stop(data: Dict[str, Any], settings: Dict[str, Dict[str, Any]],
+         launch: Optional[Callable[[Path], None]] = None) -> str:
+    from . import distill  # only Stop needs it, and it pulls in the LLM runner
+
+    home = config.global_home()
+    _clean_sessions(home)
+    store = Store(home, "global")
+    if distill.failed_recently(store, RETRY_AFTER) or not distill.pending(store):
+        return ""
+    (launch or spawn_distill)(home)
+    return ""
+
+
+def run(event: str, stdin_text: str, launch: Optional[Callable[[Path], None]] = None) -> str:
+    """Hook output for ``event`` (``""`` for none). Raises on bad input; the CLI makes that harmless."""
+    if os.environ.get("INTERN_DISTILLING") == "1":
+        return ""
+    if event not in EVENTS:
+        raise ValueError(f"unknown hook event {event!r}; use one of {', '.join(EVENTS)}")
+    data = json.loads(stdin_text) if stdin_text.strip() else {}
+    if not isinstance(data, dict):
+        raise ValueError("hook input must be a JSON object")
+    settings = _settings()
+    if event == "user-prompt":
+        return user_prompt(data, settings)
+    if event == "pre-tool":
+        return pre_tool(data, settings)
+    return stop(data, settings, launch)

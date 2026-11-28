@@ -1,13 +1,12 @@
 """A store is one intern folder: lessons and the event log. There are two, global and per project."""
 from __future__ import annotations
 
-import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
 
-from . import events
+from . import config, events, toolcache, trust
+from .fsutil import atomic_write
 from .lesson import Lesson, new_id, valid_id
 
 
@@ -15,6 +14,7 @@ from .lesson import Lesson, new_id, valid_id
 class Store:
     home: Path
     name: str  # "global" or "project"
+    trusted: bool = True  # a project store whose root is not in trusted_projects.json is listed, never recalled
 
     @property
     def lessons_dir(self) -> Path:
@@ -23,6 +23,10 @@ class Store:
     @property
     def events_path(self) -> Path:
         return self.home / "events.jsonl"
+
+    @property
+    def stats_path(self) -> Path:
+        return self.home / "stats.jsonl"
 
     def _path(self, lesson_id: str) -> Path:
         if not valid_id(lesson_id):
@@ -34,18 +38,14 @@ class Store:
 
     def save(self, lesson: Lesson) -> Path:
         path = self._path(lesson.id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Write to a temp file and rename: a crash never leaves half a lesson behind.
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".md")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(lesson.to_text())
-            os.replace(tmp, path)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
+        atomic_write(path, lesson.to_text())
+        self.refresh_tools_cache()
         return path
+
+    def refresh_tools_cache(self) -> None:
+        """Rewrite ``tools.cache`` (see toolcache.py) from the lessons on disk."""
+        toolcache.write(self.home, [tool for lesson, _ in self.all() if lesson is not None and not lesson.untrusted
+                                    for tool in lesson.scope.tools])
 
     def get(self, lesson_id: str) -> Optional[Lesson]:
         path = self._path(lesson_id)
@@ -75,5 +75,28 @@ class Store:
         if not path.exists():
             return False
         path.unlink()
+        self.refresh_tools_cache()
         events.append(self.events_path, "removed", lesson=lesson_id)
         return True
+
+
+def stores_for(cwd: Optional[Path] = None, include_untrusted: bool = False) -> list:
+    """The global store, plus the project store of ``cwd`` when that repository has one.
+
+    A project store whose root is not trusted (see trust.py) is left out, or with ``include_untrusted``
+    returned with ``trusted=False`` so `list`, `show` and `rm` can still reach it.
+    """
+    home = config.global_home()
+    stores = [Store(home, "global")]
+    root = config.find_root(cwd or Path.cwd())
+    if root is not None and (root / ".intern").exists():
+        trusted = trust.is_trusted(home, root)
+        if trusted or include_untrusted:
+            stores.append(Store(root / ".intern", "project", trusted))
+    return stores
+
+
+def all_lessons(stores: list) -> list:
+    """(store name, lesson) for every lesson that parses; broken files are skipped here, `list` reports them."""
+    return [(store.name, lesson) for store in stores if store.trusted
+            for lesson, error in store.all() if lesson is not None]

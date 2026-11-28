@@ -18,7 +18,7 @@ classifiers = [
 ]
 
 [project.scripts]
-intern = "intern_agent.cli:main"
+intern = "intern_agent.entry:main"
 
 [project.urls]
 Homepage = "https://github.com/denizbarish/intern"
@@ -28,3 +28,6 @@ packages = ["intern_agent"]
 
 [tool.setuptools.dynamic]
 version = { attr = "intern_agent.__version__" }
+
+[tool.setuptools.package-data]
+intern_agent = ["prompts/*.md"]

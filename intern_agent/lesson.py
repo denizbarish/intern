@@ -6,8 +6,8 @@ can edit either the frontmatter or the text and the lesson stays one file.
 """
 from __future__ import annotations
 
+import os
 import re
-import secrets
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Optional
@@ -22,7 +22,7 @@ _ID = re.compile(r"L-[0-9a-f]{6,32}")
 
 
 def new_id() -> str:
-    return "L-" + secrets.token_hex(3)
+    return "L-" + os.urandom(3).hex()
 
 
 def valid_id(value: str) -> bool:
@@ -58,6 +58,7 @@ class Lesson:
     refreshed: str = ""
     exposures: int = 0
     violations: int = 0
+    untrusted: bool = False  # born in a turn that read outside content (spec K7): never recalled
     notes: str = ""  # free text before the first label, kept as written
     context: str = ""
     did: str = ""
@@ -97,6 +98,8 @@ class Lesson:
             "scope": self.scope.to_dict(), "evidence": self.evidence, "created": self.created,
             "refreshed": self.refreshed, "stats": {"exposures": self.exposures, "violations": self.violations},
         }
+        if self.untrusted:
+            meta["untrusted"] = True
         return frontmatter.dumps(meta, self.body())
 
     @classmethod
@@ -123,6 +126,7 @@ class Lesson:
             source=[str(item) for item in source], scope=Scope.from_dict(meta.get("scope")),
             evidence=list(meta.get("evidence") or []), created=str(meta.get("created") or date.today().isoformat()),
             refreshed=str(meta.get("refreshed") or ""), exposures=exposures, violations=violations,
+            untrusted=meta.get("untrusted") is True,
         )
         for name, value in _parse_body(body).items():
             setattr(lesson, name, value)

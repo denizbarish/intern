@@ -160,9 +160,9 @@ class HardeningTest(unittest.TestCase):
         import time
         for text in ("-" * 200_000, "x" * 200_000, "a@" * 50_000,
                      "-----BEGIN RSA PRIVATE KEY-----" * 2_000 + "x" * 100_000, "token=" * 30_000):
-            started = time.perf_counter()
+            started = time.process_time()
             redact(text)
-            self.assertLess(time.perf_counter() - started, 2.0, text[:20])
+            self.assertLess(time.process_time() - started, 2.0, text[:20])
 
     def test_bad_field_types_raise_value_error(self) -> None:
         base = Lesson(id="L-0a1b2c", title="t").to_text()
