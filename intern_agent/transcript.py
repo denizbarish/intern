@@ -220,6 +220,9 @@ def _segments(command: str) -> Optional[List[List[str]]]:
     return [segment for segment in segments if segment]
 
 
+SYSTEM_PREFIXES = ("/usr", "/bin", "/sbin", "/opt/homebrew", "/System", "/Library/Developer/CommandLineTools", "/etc/alternatives", "/nix/store")
+
+
 def _system_program(word: str) -> bool:
     """``word`` runs the real program of that name from a system folder."""
     import shutil  # only Bash tool calls need it
@@ -229,7 +232,10 @@ def _system_program(word: str) -> bool:
     found = shutil.which(word)
     if not found or os.path.dirname(found) not in SYSTEM_BIN:
         return False
-    return os.path.basename(os.path.realpath(found)) == word
+    # The real file may have another name (Debian alternatives: awk -> mawk; multi-call coreutils), so
+    # check where it lives, not what it is called: system folders are writable by root only.
+    real = os.path.realpath(found)
+    return any(real.startswith(prefix + os.sep) for prefix in SYSTEM_PREFIXES)
 
 
 def _sed_options_local(args: List[str]) -> bool:
