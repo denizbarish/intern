@@ -104,7 +104,8 @@ def check(cwd: Path) -> Tuple[List[str], List[str], Dict[str, Any]]:
     deny = {str(rule) for data in merged for rule in ((data.get("permissions") or {}).get("deny") or [])}
     targets = [(f"{_pattern(home / 'rules')}/**", str(home / "rules") + "/x")]
     targets += [(_pattern(home / name), str(home / name)) for name in TRUST_FILES]
-    targets += [(f"{_pattern(claude / 'projects')}/**", str(claude / "projects") + "/x"),
+    # transcripts only: memory notes under projects/ must stay writable
+    targets += [(f"{_pattern(claude / 'projects')}/**/*.jsonl", str(claude / "projects") + "/x/s.jsonl"),
                 (f"{_pattern(claude)}/settings*.json", str(claude / "settings.json")),
                 (f"{_pattern(claude / 'plugins')}/**", str(claude / "plugins") + "/x")]
     denied = _edit_paths(deny)
@@ -127,7 +128,6 @@ def check(cwd: Path) -> Tuple[List[str], List[str], Dict[str, Any]]:
         written = [_absolute(path, edit_rule=False) for path in deny_write] + denied
         needed = [(_sandbox_path(home / "rules"), str(home / "rules") + "/x")]
         needed += [(_sandbox_path(home / name), str(home / name)) for name in TRUST_FILES]
-        needed += [(_sandbox_path(claude / "projects"), str(claude / "projects") + "/x")]
         lacking = [path for path, probe in needed
                    if not any(_covers(p if p.endswith("/**") or "*" in p else p.rstrip("/") + "/**",
                                       os.path.realpath(probe)) for p in written)]

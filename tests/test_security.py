@@ -251,6 +251,14 @@ class BuiltinGuardTest(Stage2Case):
                         "ls ~/.intern 2>/dev/null", "git status"):
             self.assertNotEqual(self.decision(self.pre_tool(command)[1]), "deny", command)
 
+    def test_memory_notes_next_to_transcripts_stay_writable(self) -> None:
+        memory = self.claude / "projects" / "-Users-me" / "memory" / "MEMORY.md"
+        self.assertEqual(self.pre_tool(tool="Write", file_path=str(memory), content="x")[1], "")
+        self.assertEqual(self.pre_tool(tool="Edit", file_path=str(memory), new_string="x")[1], "")
+        self.assertEqual(self.pre_tool(f"cat >> {memory} <<'EOF'\nnote\nEOF")[1], "")
+        transcript = self.claude / "projects" / "-Users-me" / "s.jsonl"
+        self.assertEqual(self.decision(self.pre_tool(f"echo x >> {transcript}")[1]), "deny")
+
     def test_shell_mcp_tools_get_the_same_protection(self) -> None:
         out = self.pre_tool(tool="mcp__box__exec", command="intern approve L-aaaaaa")[1]
         self.assertEqual(self.decision(out), "deny")

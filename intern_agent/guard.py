@@ -90,8 +90,10 @@ def _under(path: str, root: str) -> bool:
 def protected_file(home: Path, path: str, cwd: str) -> bool:
     target = os.path.realpath(os.path.join(cwd, os.path.expanduser(path)))
     config = _config_dir()
-    if _under(target, os.path.realpath(home)) or _under(target, os.path.join(config, "projects")):
+    if _under(target, os.path.realpath(home)):
         return True
+    if _under(target, os.path.join(config, "projects")) and target.endswith(".jsonl"):
+        return True  # session transcripts; the memory notes kept next to them stay writable
     if os.path.dirname(target) == config and os.path.basename(target).startswith("settings") \
             and target.endswith(".json"):
         return True
@@ -124,8 +126,8 @@ def installed_paths() -> List[str]:
 def _markers(home: Path) -> List[str]:
     config = _config_dir()
     return [str(home), os.path.realpath(home), "~/.intern", "$INTERN_HOME", "${INTERN_HOME}", ".intern/",
-            "rules.cache", "tools.cache", "trusted_projects.json", "integrity.json", ".claude/projects",
-            ".claude/settings", os.path.join(config, "projects"), os.path.join(config, "settings"),
+            "rules.cache", "tools.cache", "trusted_projects.json", "integrity.json",
+            ".claude/settings", os.path.join(config, "settings"),
             ".codex/sessions", ".codex/hooks.json", ".codex/config.toml", os.path.join(_codex_home(), "sessions"),
             "$CODEX_HOME", ".claude/plugins", os.path.join(config, "plugins"), *installed_paths()]
 
@@ -224,6 +226,8 @@ def _subcommand(argv: List[str], start: int) -> str:
 def _protected_word(home: Path, word: str, cwd: str, markers: List[str]) -> bool:
     if any(marker in word for marker in markers):
         return True
+    if ".claude/projects/" in word and word.rstrip("'\"").endswith(".jsonl"):
+        return True  # a transcript named by the default path, whatever CLAUDE_CONFIG_DIR says
     if not word or word.startswith("-") or "=" in word[:1]:
         return False
     try:
@@ -252,13 +256,17 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
         command = re.sub(r"\$'((?:[^'\\]|\\.)*)'",
                          lambda m: "'" + _ansi_c(m.group(1)).replace("'", "'\\''") + "'", command)
     mentions_intern = bool(_INTERN.search(command))
-    mentions_state = any(marker in command for marker in markers)
+    names_state = any(marker in command for marker in markers)
+    # transcripts live in <config>/projects next to memory notes, so a path there is decided file by file
+    mentions_state = names_state or ("projects" in command and ".jsonl" in command)
     if not (mentions_intern or mentions_state):
         return None
     parts = _shell_parts(command)
     if parts is None:
-        if mentions_state:
+        if names_state:
             return state  # names intern's files in a form intern cannot read: assume it writes them
+        if mentions_state:
+            return "ask", "intern could not read this command closely enough to check it; a person decides"
         return "ask", "intern could not read this command closely enough to check it; a person decides"
     calls = [(argv, _intern_call(argv)) for argv, _ in parts]
     calls_intern = any(at is not None for _, at in calls)
@@ -289,7 +297,7 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
                 return trust
         if any(marker in code for marker in markers):
             return state  # inline code that names intern's files: assume it writes them
-    if mentions_state and _HEREDOC_RE.search(command):
+    if names_state and _HEREDOC_RE.search(command):
         return state  # text fed on stdin (a script, a patch) that names intern's files
     pending: List[Optional[Tuple[str, str]]] = []
     if mentions_intern:
