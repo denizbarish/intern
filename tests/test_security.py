@@ -529,6 +529,23 @@ class ShellPatchRuleTest(unittest.TestCase):
         self.assertIsNone(guard.decide([rule], "Bash", {"command": "ls migrations"}))
 
 
+class AuditFiveTest(unittest.TestCase):
+    def test_ansi_c_escapes_are_decoded(self) -> None:
+        home = Path("/nonexistent-intern-home")
+        for command in ("su -c $'\\x69ntern approve L-aaaaaa' me", "eval $'\\151ntern\\x20trust'",
+                        "su -c $'intern\\u0020approve L-1' me"):
+            self.assertEqual((guard._shell_reason(home, command, "/") or ("",))[0], "deny", command)
+        self.assertEqual((guard._shell_reason(home, "echo $'intern\\tlist'", "/") or ("",))[0], "ask")
+
+    def test_rules_see_every_patch_path(self) -> None:
+        rule = {"id": "R-aaaaaa", "tool": "Edit", "pattern": "^migrations/", "decision": "ask", "message": "m",
+                "lesson": "L-aaaaaa"}
+        bash = {"command": "apply_patch <<'P'\n...\nP", "paths": ["README.md", "migrations/1.sql"]}
+        self.assertEqual((guard.decide([rule], "Bash", bash) or {}).get("id"), "R-aaaaaa")
+        edit = {"file_path": "README.md", "paths": ["README.md", "migrations/1.sql"], "new_string": "x"}
+        self.assertEqual((guard.decide([rule], "Edit", edit) or {}).get("id"), "R-aaaaaa")
+
+
 class SystemProgramTest(unittest.TestCase):
     def test_renamed_or_user_owned_program_is_not_local(self) -> None:
         import tempfile

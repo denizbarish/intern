@@ -200,6 +200,17 @@ def _intern_call(argv: List[str]) -> Optional[int]:
     return None
 
 
+def _ansi_c(text: str) -> str:
+    """The text of a $'...' word as bash expands it (shlex already removed the quotes)."""
+    import codecs
+
+    try:
+        return codecs.decode(re.sub(r"\\([0-7]{1,3})", lambda m: "\\x%02x" % (int(m.group(1), 8) & 0xFF), text),
+                             "unicode_escape")
+    except (UnicodeDecodeError, ValueError):
+        return text
+
+
 def _executable_file(word: str) -> bool:
     path = os.path.expanduser(word)
     return os.path.isfile(path) and os.access(path, os.X_OK)
@@ -226,6 +237,10 @@ def _shell_reason(home: Path, command: str, cwd: str, depth: int = 0) -> Optiona
     env = ("deny", f"intern must run with the agent's environment as it is; {SEPARATE}")
     state = ("deny", f"intern protects its own state and the agents' transcripts and settings; {SEPARATE}")
     markers = _markers(home)
+    ansi = "$'" in command
+    if ansi:  # read $'...' words the way bash will, so \x69ntern is seen as intern
+        command = re.sub(r"\$'((?:[^'\\]|\\.)*)'",
+                         lambda m: "'" + _ansi_c(m.group(1)).replace("'", "'\\''") + "'", command)
     mentions_intern = bool(_INTERN.search(command))
     mentions_state = any(marker in command for marker in markers)
     if not (mentions_intern or mentions_state):
@@ -273,9 +288,13 @@ def _shell_reason(home: Path, command: str, cwd: str, depth: int = 0) -> Optiona
         for argv, _ in parts:
             for word in argv[1:]:
                 if _INTERN.search(word) and re.search(r"[\s;&|<>()$`'\"\\]", word):
-                    inner = word[1:] if word.startswith("$") else word  # $'...' quoting leaves a leading $
+                    inner = word
+                    if word.startswith("$"):  # $'...': bash decodes \t, \n, \xHH, \NNN, \uHHHH first
+                        inner = _ansi_c(word[1:])
                     pending.append(_shell_reason(home, inner, cwd, depth + 1) if depth < 3 else
                                    ("ask", "intern is named in a command nested too deep to check; a person decides"))
+        if ansi:
+            pending.append(("ask", "intern is named in a command with $'...' quoting; a person decides"))
         if re.search(r"\$\(|`|<\(", command):
             pending.append(("ask", "intern is named inside a command substitution intern cannot follow; "
                                    "a person decides"))
@@ -328,6 +347,8 @@ def subject(tool_input: Any, keys=_TEXT_KEYS) -> str:
     if not isinstance(tool_input, dict):
         return str(tool_input or "")
     parts = [str(tool_input[key]) for key in keys if isinstance(tool_input.get(key), (str, int, float))]
+    # every file a patch writes is its own line, so a rule on paths sees all of them, not only the first
+    parts += [str(path) for path in (tool_input.get("paths") or []) if isinstance(path, str)][:200]
     if keys is _TEXT_KEYS:
         for edit in tool_input.get("edits") or []:
             if isinstance(edit, dict) and isinstance(edit.get("new_string"), str):
@@ -392,8 +413,9 @@ def decide(rules: List[Dict[str, Any]], tool: str, tool_input: Any) -> Optional[
     data = tool_input if isinstance(tool_input, dict) else {}
     if shell_tool(tool) and data.get("paths"):
         # a shell call that applies a patch (Codex apply_patch heredoc) writes files: Edit rules apply too
-        as_edit = {"file_path": data["paths"][0], "paths": data["paths"], "new_string": data.get("command", "")}
-        hits += [rule for rule in rules if rule not in hits and matches(rule, "Edit", as_edit)]
+        for path in data["paths"]:
+            as_edit = {"file_path": path, "new_string": data.get("command", "")}
+            hits += [rule for rule in rules if rule not in hits and matches(rule, "Edit", as_edit)]
     hits.sort(key=lambda rule: (rule.get("decision") != "deny", str(rule.get("id"))))
     return hits[0] if hits else None
 
