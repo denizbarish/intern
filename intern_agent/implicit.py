@@ -63,7 +63,9 @@ REJECTED = ("The user doesn't want to proceed with this tool use", "The tool use
 REJECTED_RESULT = "User rejected tool use"
 INTERRUPTED = "[Request interrupted by user for tool use]"
 NOT_REJECTIONS = {"ExitPlanMode", "AskUserQuestion"}  # a "no" there answers a question, it rejects no action
-_BACKGROUND = re.compile(r"(?<![\w-])(?:nohup|setsid|disown)(?![\w-])|(?:^|[^&>|<\d])&(?:\s|$)(?!&)")
+# A lone & anywhere (not &&, &>, >&, |&) or a program that keeps running after the call returns.
+_BACKGROUND = re.compile(r"(?<![\w-])(?:nohup|setsid|disown|tmux|screen|at|batch|systemd-run|daemonize|launchctl|"
+                         r"start-stop-daemon)(?![\w-])|(?<![&>|])&(?![&>])")
 _SESSION = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 

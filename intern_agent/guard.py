@@ -57,7 +57,9 @@ _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # Programs that run the rest of their arguments as a command; script, expect and unbuffer also give it a
 # pseudo-terminal, which is how an agent would answer intern's /dev/tty question itself.
 _WRAPPERS = {"env", "sudo", "doas", "script", "nice", "time", "nohup", "exec", "command", "xargs", "timeout",
-             "stdbuf", "setsid", "unbuffer", "expect", "caffeinate", "builtin"}
+             "stdbuf", "setsid", "unbuffer", "expect", "caffeinate", "builtin", "eval", "watch", "flock",
+             "ionice", "taskset", "chrt", "su", "runuser", "sg", "nsenter", "unshare", "firejail", "bwrap",
+             "chroot", "parallel", "entr", "systemd-run", "sandbox-exec", "arch"}
 _PTY_WRAPPERS = {"script", "expect", "unbuffer"}
 _PTY_CODE = re.compile(r"\b(?:pty|forkpty|openpty|spawn)\b")
 _INTERPRETER = re.compile(r"^(?:python[0-9.]*|perl|ruby|node|sh|bash|zsh|dash|ksh|fish|osascript|php|lua|deno|bun|"
@@ -188,8 +190,19 @@ def _intern_call(argv: List[str]) -> Optional[int]:
         if wrapped:  # a wrapper's options and arguments: look further for the program it runs
             index += 1
             continue
-        return None
+        break
+    # Fail closed for programs intern does not know: any later word that is intern itself (the bare name,
+    # or a path to an executable file called intern) counts as a call. A folder named intern does not.
+    for later in range(index + 1, len(argv)):
+        word = argv[later]
+        if word == "intern" or (os.path.basename(word) == "intern" and _executable_file(word)):
+            return later
     return None
+
+
+def _executable_file(word: str) -> bool:
+    path = os.path.expanduser(word)
+    return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
 def _subcommand(argv: List[str], start: int) -> str:
@@ -250,9 +263,10 @@ def _shell_reason(home: Path, command: str, cwd: str) -> Optional[Tuple[str, str
                 return trust
         if any(marker in code for marker in markers):
             return state  # inline code that names intern's files: assume it writes them
-    if mentions_state and _HEREDOC_RE.search(command) and \
-            any(argv and _INTERPRETER.match(os.path.basename(argv[0])) for argv, _ in parts):
-        return state  # a script fed on stdin that names intern's files
+    if mentions_state and _HEREDOC_RE.search(command):
+        return state  # text fed on stdin (a script, a patch) that names intern's files
+    if mentions_intern and re.search(r"\$\(|`|<\(", command):
+        return "ask", "intern is named inside a command substitution intern cannot follow; a person decides"
     for argv, targets in parts:
         if any(_protected_word(home, target, cwd, markers) for target in targets):
             return state
@@ -272,6 +286,8 @@ def builtin_reason(home: Path, tool: str, tool_input: Any, cwd: str) -> Optional
         paths += [str(item) for item in (data.get("paths") or []) if isinstance(item, str) and item]
         if any(protected_file(home, path, cwd) for path in paths):
             return "deny", f"intern protects its own state and the agents' transcripts and settings; {SEPARATE}"
+        if data.get("unparsed"):
+            return "ask", "intern could not tell which files this patch writes; a person decides"
         return None
     if not shell_tool(tool):
         return None

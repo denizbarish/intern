@@ -220,7 +220,10 @@ def _segments(command: str) -> Optional[List[List[str]]]:
     return [segment for segment in segments if segment]
 
 
-SYSTEM_PREFIXES = ("/usr", "/bin", "/sbin", "/opt/homebrew", "/System", "/Library/Developer/CommandLineTools", "/etc/alternatives", "/nix/store")
+# Programs whose real file has another name: Debian alternatives and multi-call binaries.
+PROGRAM_ALIASES = {"awk": {"mawk", "gawk", "nawk", "original-awk"}, "sh": {"dash", "bash"},
+                   "vi": {"vim", "nvim"}, "python3": {"python3.%d" % minor for minor in range(8, 20)}}
+MULTI_CALL = {"coreutils", "busybox", "toybox"}
 
 
 def _system_program(word: str) -> bool:
@@ -232,10 +235,32 @@ def _system_program(word: str) -> bool:
     found = shutil.which(word)
     if not found or os.path.dirname(found) not in SYSTEM_BIN:
         return False
-    # The real file may have another name (Debian alternatives: awk -> mawk; multi-call coreutils), so
-    # check where it lives, not what it is called: system folders are writable by root only.
     real = os.path.realpath(found)
-    return any(real.startswith(prefix + os.sep) for prefix in SYSTEM_PREFIXES)
+    name = os.path.basename(real)
+    if name != word and name not in PROGRAM_ALIASES.get(word, ()) and name not in MULTI_CALL:
+        return False  # a renamed program: /usr/local/bin/cat that is really curl
+    return _root_owned(real)
+
+
+def _root_owned(path: str) -> bool:
+    """The file and every folder above it belong to root and only root can write them. Folders a user
+    owns (Homebrew, /usr/local on many Macs, ~/.local) fail: an agent running as the user could put any
+    program there under a harmless name."""
+    import stat
+
+    current = path
+    while True:
+        try:
+            info = os.stat(current)
+        except OSError:
+            return False
+        if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not (
+                stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX and current == "/tmp"):
+            return False
+        parent = os.path.dirname(current)
+        if parent == current:
+            return True
+        current = parent
 
 
 def _sed_options_local(args: List[str]) -> bool:

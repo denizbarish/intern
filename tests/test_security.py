@@ -460,3 +460,75 @@ class DoctorTest(Stage2Case):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditFourTest(BuiltinGuardTest):
+    """Automated review of 171e321 and its follow-up (2026-11-28)."""
+
+    def test_unknown_wrappers_and_substitutions_fail_closed(self) -> None:
+        for command in ("watch -n1 intern approve L-aaaaaa", "flock /tmp/l intern approve-rule R-123456",
+                        "eval intern trust", "ionice -c3 intern disable-rule R-123456",
+                        "somewrapper --flag intern approve L-aaaaaa"):
+            self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny", command)
+        for command in ("echo $(intern approve L-1)", "x=`intern trust`", "cat <(intern rules)"):
+            self.assertIn(self.decision(self.pre_tool(command)[1]), ("ask", "deny"), command)
+        folder = self.work / "intern"
+        folder.mkdir()
+        self.assertEqual(self.pre_tool(f"git -C {folder} rm x")[1], "")
+
+    def test_heredoc_naming_intern_state_is_denied_whatever_reads_it(self) -> None:
+        command = f"apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: {self.home}/rules.cache\nEOF"
+        self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny")
+
+
+class CodexPatchTest(unittest.TestCase):
+    def test_headers_with_loose_spacing_are_read(self) -> None:
+        from intern_agent.adapters import codex
+        patch = "*** Begin Patch\n  ***  Update File :  a.py \n***Add File:b.py\n*** End Patch"
+        self.assertEqual(codex.patch_paths(patch), ["a.py", "b.py"])
+
+    def test_unreadable_patch_asks(self) -> None:
+        from intern_agent.adapters import codex
+        tool, data = codex.canonical_tool("apply_patch", {"input": "*** Begin Patch\n*** Rewrite: x\n*** End Patch"})
+        self.assertEqual(tool, "Edit")
+        self.assertTrue(data.get("unparsed"))
+        self.assertEqual(guard.builtin_reason(Path("/nonexistent-intern-home"), tool, data, "/")[0], "ask")
+
+    def test_shell_apply_patch_becomes_an_edit(self) -> None:
+        from intern_agent.adapters import codex
+        tool, data = codex.canonical_tool("shell", {"command": ["bash", "-lc",
+                                                                "apply_patch <<'P'\n*** Update File: x.py\nP"]})
+        self.assertEqual((tool, data["paths"]), ("Edit", ["x.py"]))
+
+
+class SystemProgramTest(unittest.TestCase):
+    def test_renamed_or_user_owned_program_is_not_local(self) -> None:
+        import tempfile
+        from intern_agent import transcript
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "cat"
+            fake.write_text("#!/bin/sh\n")
+            fake.chmod(0o755)
+            with mock.patch("shutil.which", return_value=str(fake)), \
+                    mock.patch.object(transcript, "SYSTEM_BIN", (tmp,)):
+                self.assertFalse(transcript._system_program("cat"))  # a folder the user owns
+        with mock.patch("shutil.which", return_value="/usr/bin/cat"), \
+                mock.patch("os.path.realpath", return_value="/usr/bin/curl"):
+            self.assertFalse(transcript._system_program("cat"))  # a program under another name
+
+    def test_alias_names_are_accepted(self) -> None:
+        from intern_agent import transcript
+        with mock.patch("shutil.which", return_value="/usr/bin/awk"), \
+                mock.patch("os.path.realpath", return_value="/usr/bin/mawk"), \
+                mock.patch.object(transcript, "_root_owned", return_value=True):
+            self.assertTrue(transcript._system_program("awk"))
+
+
+class BackgroundTest(unittest.TestCase):
+    def test_lone_ampersand_and_detached_programs(self) -> None:
+        from intern_agent import implicit
+        for command in ("sleep 9 &", "a & b", "x&", "tmux new -d 'git checkout .'", "screen -dm sh",
+                        "echo x | at now"):
+            self.assertTrue(implicit._BACKGROUND.search(command), command)
+        for command in ("a && b", "cmd &> log", "cmd 2>&1", "cmd |& tee x"):
+            self.assertFalse(implicit._BACKGROUND.search(command), command)

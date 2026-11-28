@@ -47,7 +47,9 @@ INJECTED = ("<environment_context>", "<user_instructions>", "# AGENTS.md", "<sub
             "<turn_aborted>", "<user_shell_command>")
 ASK_AS_DENY = ("intern would ask a person before this call, and Codex hooks cannot ask, so it is denied. "
                "If you mean it, run it yourself in your own terminal. Reason: ")
-_PATCH_PATH = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+?)\s*$", re.M)
+# Header lines the way apply_patch reads them: surrounding blanks and spacing do not matter.
+_PATCH_PATH = re.compile(r"^\s*\*\*\*\s*(?:(?:Add|Update|Delete)\s+File|Move\s+to)\s*:\s*(.+?)\s*$", re.M | re.I)
+_PATCH_HEADER = re.compile(r"^\s*\*\*\*", re.M)
 _SESSION = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 
@@ -79,11 +81,20 @@ def canonical_tool(name: str, tool_input: Any) -> Tuple[str, Any]:
         patch = str(data.get("command") or data.get("input") or data.get("patch") or
                     (tool_input if isinstance(tool_input, str) else ""))
         paths = patch_paths(patch)
-        return "Edit", {"file_path": paths[0] if paths else "", "paths": paths, "new_string": patch}
+        data_out = {"file_path": paths[0] if paths else "", "paths": paths, "new_string": patch}
+        if not paths and _PATCH_HEADER.search(patch):
+            data_out["unparsed"] = True  # a patch whose files intern cannot name: the guard asks
+        return "Edit", data_out
     if name in SHELL_TOOLS:
         command = data.get("command") if "command" in data else data.get("cmd")
         if command is None and isinstance(tool_input, (str, list)):
             command = tool_input
+        text = _command(command)
+        if "apply_patch" in text and _PATCH_HEADER.search(text):
+            # apply_patch fed a heredoc through the shell writes files like the apply_patch tool does
+            paths = patch_paths(text)
+            return "Edit", {"file_path": paths[0] if paths else "", "paths": paths, "new_string": text,
+                            **({} if paths else {"unparsed": True})}
         return "Bash", {"command": _command(command), **({"workdir": data["workdir"]} if data.get("workdir") else {})}
     return name, tool_input
 

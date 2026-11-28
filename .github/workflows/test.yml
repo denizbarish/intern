@@ -26,6 +26,11 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -v
+        env:
+          # Shared runners are slower and noisier than a laptop; the local budgets stay strict.
+          INTERN_HOOK_BUDGET_MS: "300"
+          INTERN_STOP_BUDGET_MS: "200"
+          INTERN_GUARD_BUDGET_MS: "200"
       - name: Build and install the wheel
         run: |
           python -m pip install --upgrade pip
