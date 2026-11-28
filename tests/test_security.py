@@ -263,6 +263,11 @@ class BuiltinGuardTest(Stage2Case):
                         f"cat > {folder}/tool-results/x.txt <<'EOF'\nx\nEOF",
                         f"echo x >> {folder}/memory/../s.jsonl"):
             self.assertIn(self.decision(self.pre_tool(command)[1]), ("deny", "ask"), command)
+        memdir = folder / "memory"
+        for command in (f"echo x > {memdir}/$(echo ../s.jsonl)", f"echo x > {memdir}/*", f"cp x {memdir}/",
+                        f"cd {memdir} && echo x >> ../s.jsonl", f"echo x > {memdir}/`printf ../s.jsonl`",
+                        f"echo x > {memdir}/{{a,../s.jsonl}}"):
+            self.assertIn(self.decision(self.pre_tool(command)[1]), ("deny", "ask"), command)
         link = self.claude / "projects" / "-Users-me" / "memory" / "link.md"
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to(transcript)

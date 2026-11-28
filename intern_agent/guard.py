@@ -243,16 +243,16 @@ def _memory_note(target: str, projects: str) -> bool:
     return len(rest) >= 3 and rest[1] == "memory" and ".." not in rest
 
 
-def _without_memory_paths(command: str) -> str:
-    """The command with memory-note paths taken out, so naming one does not count as naming intern's
-    state. A path with .. in it is kept: it may climb out of the memory folder."""
-    return _MEMORY_PATH.sub(lambda m: "" if ".." not in m.group(0) else m.group(0), command)
+_SHELL_EXPANSION = re.compile(r"[$`*?\[\]{}()\\]")
 
 
 def _protected_word(home: Path, word: str, cwd: str, markers: List[str]) -> bool:
-    if _MEMORY_PATH.fullmatch(word.strip("'\"")) and ".." not in word:
-        try:  # a memory note: allowed only when its real path (links followed) is one
-            return protected_file(home, word.strip("'\""), cwd)
+    named = any(marker in word for marker in markers) or "projects" in word
+    if named and _SHELL_EXPANSION.search(word):
+        return True  # the shell will expand it into a path intern cannot see: fail closed
+    if _MEMORY_PATH.fullmatch(word) and not word.endswith("/memory/"):
+        try:  # a memory note: allowed only when its real path (links and .. followed) is one
+            return protected_file(home, word, cwd)
         except (OSError, ValueError):
             return True
     if any(marker in word for marker in markers):
@@ -285,12 +285,10 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
         command = re.sub(r"\$'((?:[^'\\]|\\.)*)'",
                          lambda m: "'" + _ansi_c(m.group(1)).replace("'", "'\\''") + "'", command)
     mentions_intern = bool(_INTERN.search(command))
-    # memory notes live in <config>/projects next to transcripts: a command that only names a memory note
-    # does not name intern's state, everything else under projects/ does
-    scrubbed = _without_memory_paths(command)
-    names_state = any(marker in scrubbed for marker in markers)
-    # a path spelled another way (a /var link, a relative path) is still checked word by word
-    mentions_state = names_state or "projects" in scrubbed
+    names_state = any(marker in command for marker in markers)
+    # Memory notes sit in <config>/projects next to transcripts, so a command that names that folder (or a
+    # path spelled another way: a /var link, a relative path) is checked word by word on parsed words.
+    mentions_state = names_state or "projects" in command
     if not (mentions_intern or mentions_state):
         return None
     parts = _shell_parts(command)
@@ -327,11 +325,17 @@ def _shell_verdict(home: Path, command: str, cwd: str, depth: int) -> Optional[T
                 return env  # intern started under a pseudo-terminal the agent controls
             if any(re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", code) for word in _TRUST_COMMANDS):
                 return trust
-        if any(marker in _without_memory_paths(code) for marker in markers) or \
+        if any(marker in code for marker in markers) or \
                 any(_safe_protected(home, m.group(0), cwd) for m in _CODE_PATH.finditer(code)):
-            return state  # inline code that names intern's files or a protected path: assume it writes them  # inline code that names intern's files: assume it writes them
-    if names_state and _HEREDOC_RE.search(command):
-        return state  # text fed on stdin (a script, a patch) that names intern's files
+            return state  # inline code that names intern's files or a protected path: assume it writes them
+    if _HEREDOC_RE.search(command) and "\n" in command:
+        body = command.split("\n", 1)[1]
+        readers = {os.path.basename(argv[0]) for argv, _ in parts if argv}
+        # cat and tee only copy the text to the target, which is checked below; any other reader (a shell,
+        # an interpreter, apply_patch) may act on what the text names
+        if readers - {"cat", "tee"} and (any(marker in body for marker in markers) or
+                                         any(_safe_protected(home, m.group(0), cwd) for m in _CODE_PATH.finditer(body))):
+            return state
     pending: List[Optional[Tuple[str, str]]] = []
     if mentions_intern:
         # A command string handed to a wrapper (eval 'x', su -c 'x', watch 'x', flock -c 'x') is a command:
