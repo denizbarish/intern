@@ -91,10 +91,11 @@ def canonical_tool(name: str, tool_input: Any) -> Tuple[str, Any]:
             command = tool_input
         text = _command(command)
         if "apply_patch" in text and _PATCH_HEADER.search(text):
-            # apply_patch fed a heredoc through the shell writes files like the apply_patch tool does
+            # apply_patch fed a heredoc through the shell writes files like the apply_patch tool does. The
+            # call stays a shell call (every shell check still runs); the guard also checks these paths.
             paths = patch_paths(text)
-            return "Edit", {"file_path": paths[0] if paths else "", "paths": paths, "new_string": text,
-                            **({} if paths else {"unparsed": True})}
+            return "Bash", {"command": text, "paths": paths, **({} if paths else {"unparsed": True}),
+                            **({"workdir": data["workdir"]} if data.get("workdir") else {})}
         return "Bash", {"command": _command(command), **({"workdir": data["workdir"]} if data.get("workdir") else {})}
     return name, tool_input
 

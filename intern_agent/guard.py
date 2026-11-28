@@ -221,7 +221,7 @@ def _protected_word(home: Path, word: str, cwd: str, markers: List[str]) -> bool
         return False
 
 
-def _shell_reason(home: Path, command: str, cwd: str) -> Optional[Tuple[str, str]]:
+def _shell_reason(home: Path, command: str, cwd: str, depth: int = 0) -> Optional[Tuple[str, str]]:
     trust = ("deny", f"commands that grant trust or change rules are for a person; {SEPARATE}")
     env = ("deny", f"intern must run with the agent's environment as it is; {SEPARATE}")
     state = ("deny", f"intern protects its own state and the agents' transcripts and settings; {SEPARATE}")
@@ -232,8 +232,9 @@ def _shell_reason(home: Path, command: str, cwd: str) -> Optional[Tuple[str, str
         return None
     parts = _shell_parts(command)
     if parts is None:
-        return ("ask", "intern could not read this command closely enough to check it; a person decides") \
-            if mentions_intern or mentions_state else None
+        if mentions_state:
+            return state  # names intern's files in a form intern cannot read: assume it writes them
+        return "ask", "intern could not read this command closely enough to check it; a person decides"
     calls = [(argv, _intern_call(argv)) for argv, _ in parts]
     calls_intern = any(at is not None for _, at in calls)
     for argv, at in calls:
@@ -265,17 +266,27 @@ def _shell_reason(home: Path, command: str, cwd: str) -> Optional[Tuple[str, str
             return state  # inline code that names intern's files: assume it writes them
     if mentions_state and _HEREDOC_RE.search(command):
         return state  # text fed on stdin (a script, a patch) that names intern's files
-    if mentions_intern and re.search(r"\$\(|`|<\(", command):
-        return "ask", "intern is named inside a command substitution intern cannot follow; a person decides"
+    pending: List[Optional[Tuple[str, str]]] = []
+    if mentions_intern:
+        # A command string handed to a wrapper (eval 'x', su -c 'x', watch 'x', flock -c 'x') is a command:
+        # read it again, a few levels deep, and keep its verdict. Too deep to follow: a person decides.
+        for argv, _ in parts:
+            for word in argv[1:]:
+                if (" " in word or ";" in word or "&" in word or "|" in word) and _INTERN.search(word):
+                    pending.append(_shell_reason(home, word, cwd, depth + 1) if depth < 3 else
+                                   ("ask", "intern is named in a command nested too deep to check; a person decides"))
+        if re.search(r"\$\(|`|<\(", command):
+            pending.append(("ask", "intern is named inside a command substitution intern cannot follow; "
+                                   "a person decides"))
     for argv, targets in parts:
         if any(_protected_word(home, target, cwd, markers) for target in targets):
-            return state
+            return state  # deny outranks anything pending
         program = os.path.basename(argv[0]) if argv else ""
         writes = program in _WRITERS or (program == "sed" and any(w.startswith("-") and "i" in w.lstrip("-")[:1]
                                                                    or w.startswith("--in-place") for w in argv[1:]))
         if writes and any(_protected_word(home, word, cwd, markers) for word in argv[1:] if not word.startswith("-")):
-            return state
-    return None
+            return state  # deny outranks anything pending
+    return strictest(pending)
 
 
 def builtin_reason(home: Path, tool: str, tool_input: Any, cwd: str) -> Optional[Tuple[str, str]]:
@@ -292,7 +303,22 @@ def builtin_reason(home: Path, tool: str, tool_input: Any, cwd: str) -> Optional
     if not shell_tool(tool):
         return None
     command = str(data.get("command") or data.get("cmd") or "") if data else str(tool_input or "")
-    return _shell_reason(home, command, cwd)
+    results = [_shell_reason(home, command, cwd)]
+    patch = [str(item) for item in (data.get("paths") or []) if isinstance(item, str) and item]
+    if any(protected_file(home, path, cwd) for path in patch):
+        results.append(("deny", f"intern protects its own state and the agents' transcripts and settings; {SEPARATE}"))
+    if data.get("unparsed"):
+        results.append(("ask", "intern could not tell which files this patch writes; a person decides"))
+    return strictest(results)
+
+
+_SEVERITY = {"deny": 2, "ask": 1}
+
+
+def strictest(results: List[Optional[Tuple[str, str]]]) -> Optional[Tuple[str, str]]:
+    """The most severe of several verdicts: deny over ask over nothing."""
+    found = [result for result in results if result]
+    return max(found, key=lambda result: _SEVERITY.get(result[0], 0)) if found else None
 
 
 # ---- 3. rules ----------------------------------------------------------------------------------------

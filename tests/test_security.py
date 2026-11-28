@@ -476,6 +476,15 @@ class AuditFourTest(BuiltinGuardTest):
         folder.mkdir()
         self.assertEqual(self.pre_tool(f"git -C {folder} rm x")[1], "")
 
+    def test_command_strings_given_to_wrappers_are_read_again(self) -> None:
+        for command in ("su -c 'intern approve L-aaaaaa' me", "flock -c 'intern trust' /tmp/l",
+                        "parallel ::: 'intern approve-rule R-123456'", "eval 'cd /tmp; intern disable-rule R-1'"):
+            self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny", command)
+
+    def test_deny_outranks_a_pending_ask(self) -> None:
+        command = f"echo $(intern list) > {self.home}/rules.cache"
+        self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny")
+
     def test_heredoc_naming_intern_state_is_denied_whatever_reads_it(self) -> None:
         command = f"apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: {self.home}/rules.cache\nEOF"
         self.assertEqual(self.decision(self.pre_tool(command)[1]), "deny")
@@ -498,7 +507,12 @@ class CodexPatchTest(unittest.TestCase):
         from intern_agent.adapters import codex
         tool, data = codex.canonical_tool("shell", {"command": ["bash", "-lc",
                                                                 "apply_patch <<'P'\n*** Update File: x.py\nP"]})
-        self.assertEqual((tool, data["paths"]), ("Edit", ["x.py"]))
+        self.assertEqual((tool, data["paths"]), ("Bash", ["x.py"]))
+        home = Path("/nonexistent-intern-home")
+        # the shell checks still run: a trust command next to the patch is denied
+        tool, data = codex.canonical_tool("shell", {"command": "apply_patch <<'P'\n*** Update File: x.py\nP\n"
+                                                               "intern approve L-aaaaaa"})
+        self.assertEqual(guard.builtin_reason(home, tool, data, "/")[0], "deny")
 
 
 class SystemProgramTest(unittest.TestCase):
