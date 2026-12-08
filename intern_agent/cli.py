@@ -649,7 +649,7 @@ def cmd_config(args: argparse.Namespace) -> int:
     if args.value not in config.GUARD_ASK_VALUES:
         print(f"intern: guard.ask must be one of {', '.join(config.GUARD_ASK_VALUES)}", file=sys.stderr)
         return 1
-    effect = ("calls the guard would ask about go through without a question; deny stays"
+    effect = ("ask rules let the call through without a question; built-in asks and deny stay"
               if args.value == "allow" else "the guard asks again")
     refused = _person("change a setting", f"Set guard.ask = {args.value}: {effect}", args.value)
     if refused is not None:
