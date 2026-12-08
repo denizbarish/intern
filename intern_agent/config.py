@@ -34,8 +34,8 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
     # Set when Claude Code runs with CLAUDE_CONFIG_DIR pointing elsewhere; corrections are verified only
     # against transcripts in ~/.claude or this folder.
     "claude": {"config_dir": ""},
-    # "allow" lets a built-in ask (an unreadable command, a folder intern protects) and an ask rule
-    # through. Deny rules still run, and asks about rules that could not be checked stay (guard.run).
+    # "allow" lets an ask rule through without a question. Built-in asks (a command intern cannot read,
+    # a folder it protects) and asks about rules that could not be checked always stay (guard.run).
     "guard": {"ask": "ask"},
 }
 

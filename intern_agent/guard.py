@@ -564,9 +564,9 @@ def _record(home: Path, data: Dict[str, Any], decision: str, rule: str, lesson: 
 def run(home: Path, data: Dict[str, Any], waive_asks: bool = False) -> str:
     """Hook output for a PreToolUse input, or ``""`` when nothing stops the call.
 
-    ``waive_asks`` (``guard.ask = "allow"``) lets a built-in ask or an ask rule through. A built-in ask
-    then goes on to the rules, so a deny rule still stops the call. Asks raised because the rules could
-    not be checked (state, integrity, size, a pattern that does not compile) are never waived."""
+    ``waive_asks`` (``guard.ask = "allow"``) lets an ask rule through, and nothing else: built-in asks
+    (a command intern cannot read, a folder it protects) and asks about rules that could not be checked
+    (state, integrity, size, a pattern that does not compile) always go to a person."""
     from . import integrity
 
     tool = str(data.get("tool_name") or "")
@@ -576,7 +576,7 @@ def run(home: Path, data: Dict[str, Any], waive_asks: bool = False) -> str:
     if not guarded and not (home / "rules").exists():
         return ""
     verdict = builtin_reason(home, tool, tool_input, cwd) if guarded else None
-    if verdict and not (waive_asks and verdict[0] == "ask"):
+    if verdict:
         _record(home, data, verdict[0], "builtin")
         return _output(verdict[0], f"intern: {verdict[1]}")
     current = state(home)

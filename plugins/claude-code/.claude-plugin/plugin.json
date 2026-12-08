@@ -1,6 +1,6 @@
 {
   "name": "intern",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Lessons a coding agent learns from its own mistakes: captures corrections, recalls the lessons that apply, distills new ones at the end of a turn.",
   "author": {"name": "denizbarish", "url": "https://github.com/denizbarish"},
   "homepage": "https://github.com/denizbarish/intern",

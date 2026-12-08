@@ -3,6 +3,14 @@
 All notable changes to intern. Versions follow [Semantic Versioning](https://semver.org/); before 1.0 a
 minor version may change the lesson or event format (each change ships with a migration in `migrate.py`).
 
+## 0.2.1 (2026-12-08)
+
+### Fixed
+- `guard.ask = "allow"` no longer waives built-in asks (a command intern cannot read, `$'...'` quoting,
+  intern named inside a command substitution, a folder intern protects, a patch whose targets are
+  unknown). These are cases where intern cannot tell whether the call touches its own state, so they
+  always go to a person. `allow` now only lets ask rules through.
+
 ## 0.2.0 (2026-12-08)
 
 ### Added
