@@ -3,6 +3,16 @@
 All notable changes to intern. Versions follow [Semantic Versioning](https://semver.org/); before 1.0 a
 minor version may change the lesson or event format (each change ships with a migration in `migrate.py`).
 
+## 0.2.0 (2026-12-08)
+
+### Added
+- `guard.ask` in `config.toml`: `"allow"` lets a built-in ask (an unreadable command, a folder intern
+  protects) and an ask rule through. Deny rules still run, and asks about rules that could not be checked
+  (unreadable or changed rule files, input too long, a pattern that does not compile) stay. The default,
+  `"ask"`, is unchanged.
+- `intern config set guard.ask allow|ask` changes it. Like `approve`, it asks a person on /dev/tty to
+  type the value, refuses inside an agent session, and the guard denies it from an agent's shell.
+
 ## 0.1.0 (2026-11-28)
 
 Stage 4: a second agent, exports for agents without hooks, and the open source release.

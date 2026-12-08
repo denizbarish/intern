@@ -285,7 +285,7 @@ class PluginFilesTest(unittest.TestCase):
     def test_versions_agree(self) -> None:
         plugin = json.loads((REPO / "plugins" / "claude-code" / ".claude-plugin" / "plugin.json").read_text())
         market = json.loads((REPO / ".claude-plugin" / "marketplace.json").read_text())
-        self.assertEqual(__version__, "0.1.0")
+        self.assertEqual(__version__, "0.2.0")
         self.assertEqual(plugin["version"], __version__)
         self.assertEqual(market["plugins"][0]["version"], __version__)
         self.assertIn(f"## {__version__}", (REPO / "CHANGELOG.md").read_text(encoding="utf-8"))

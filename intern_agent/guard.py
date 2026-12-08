@@ -8,7 +8,7 @@ The PreToolUse hook calls ``run`` before recall, in this order:
    ``<claude config>/settings*.json``, ``$CODEX_HOME/sessions`` or ``$CODEX_HOME``'s ``hooks.json`` and
    ``config.toml`` is denied. So is a shell command
    that writes to intern's files, runs a command that grants trust (``intern approve``, ``approve-rule``,
-   ``reject``, ``disable-rule``, ``trust``, ``rm``), or runs intern with its environment altered
+   ``reject``, ``disable-rule``, ``trust``, ``rm``, ``config``), or runs intern with its environment altered
    (``env -u``, ``env -i``, ``script``, ``unset``, ``INTERN_HOME=`` and the like). These are speed
    bumps: the agent runs as the same OS user, and the real boundary is Claude Code's permission rules and
    sandbox (``intern doctor``).
@@ -48,7 +48,7 @@ _TARGET_KEYS = ("command", "file_path", "notebook_path", "path")
 ASK_TAMPER = "intern state changed outside intern; run `intern doctor`"
 SEPARATE = "run this yourself in a separate terminal"
 _INTERN = re.compile(r"(?<![\w.-])(?:intern|intern_agent)(?![\w.-])")
-_TRUST_COMMANDS = {"approve", "approve-rule", "reject", "disable-rule", "trust", "rm"}
+_TRUST_COMMANDS = {"approve", "approve-rule", "reject", "disable-rule", "trust", "rm", "config"}
 _AGENT_VARS = re.compile(r"(?:INTERN_[A-Z_]+|CLAUDE_CONFIG_DIR|CLAUDECODE|CLAUDE_CODE_SESSION_ID|CODEX_[A-Z_]+|"
                          r"GEMINI_CLI|PATH|PYTHONPATH|PYTHONHOME)=")
 _AGENT_NAMES = re.compile(r"^(?:INTERN_[A-Z_]+|CLAUDE_CONFIG_DIR|CLAUDECODE|CLAUDE_CODE_SESSION_ID|CODEX_[A-Z_]+|"
@@ -561,8 +561,12 @@ def _record(home: Path, data: Dict[str, Any], decision: str, rule: str, lesson: 
         pass  # a full disk must not let the call through either; the decision still stands
 
 
-def run(home: Path, data: Dict[str, Any]) -> str:
-    """Hook output for a PreToolUse input, or ``""`` when nothing stops the call."""
+def run(home: Path, data: Dict[str, Any], waive_asks: bool = False) -> str:
+    """Hook output for a PreToolUse input, or ``""`` when nothing stops the call.
+
+    ``waive_asks`` (``guard.ask = "allow"``) lets a built-in ask or an ask rule through. A built-in ask
+    then goes on to the rules, so a deny rule still stops the call. Asks raised because the rules could
+    not be checked (state, integrity, size, a pattern that does not compile) are never waived."""
     from . import integrity
 
     tool = str(data.get("tool_name") or "")
@@ -572,7 +576,7 @@ def run(home: Path, data: Dict[str, Any]) -> str:
     if not guarded and not (home / "rules").exists():
         return ""
     verdict = builtin_reason(home, tool, tool_input, cwd) if guarded else None
-    if verdict:
+    if verdict and not (waive_asks and verdict[0] == "ask"):
         _record(home, data, verdict[0], "builtin")
         return _output(verdict[0], f"intern: {verdict[1]}")
     current = state(home)
@@ -603,7 +607,7 @@ def run(home: Path, data: Dict[str, Any]) -> str:
     except re.error as exc:
         _record(home, data, "ask", "state")
         return _output("ask", f"intern: a rule pattern does not compile ({exc}); {ASK_TAMPER}")
-    if rule is None:
+    if rule is None or (waive_asks and rule.get("decision") == "ask"):
         return ""
     _record(home, data, str(rule.get("decision")), str(rule.get("id")), rule.get("lesson"))
     return _output(str(rule.get("decision")), reason(rule))
