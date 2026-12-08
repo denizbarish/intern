@@ -1,2 +1,2 @@
 """intern: lessons a coding agent learns from its own mistakes."""
-__version__ = "0.1.0"
+__version__ = "0.2.0"

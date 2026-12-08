@@ -611,3 +611,72 @@ class BackgroundTest(unittest.TestCase):
             self.assertTrue(implicit._BACKGROUND.search(command), command)
         for command in ("a && b", "cmd &> log", "cmd 2>&1", "cmd |& tee x"):
             self.assertFalse(implicit._BACKGROUND.search(command), command)
+
+
+class GuardAskAllowTest(Stage2Case):
+    """guard.ask = "allow" lets an ask through; deny decisions still stop the call."""
+
+    decision = BuiltinGuardTest.decision
+
+    def set_guard_ask(self, value: str) -> None:
+        (self.home / "config.toml").write_text(f'[guard]\nask = "{value}"\n', encoding="utf-8")
+
+    def test_default_still_asks(self) -> None:
+        self.assertEqual(self.decision(self.pre_tool("echo $'x'")[1]), "ask")
+
+    def test_allow_lets_an_ask_through(self) -> None:
+        self.set_guard_ask("allow")
+        self.assertEqual(self.decision(self.pre_tool("echo $'x'")[1]), "")
+
+    def test_allow_keeps_deny(self) -> None:
+        self.set_guard_ask("allow")
+        self.assertEqual(self.decision(self.pre_tool("intern approve L-aaaaaa")[1]), "deny")
+        self.assertEqual(self.decision(self.pre_tool(tool="Edit", file_path=str(self.claude / "settings.json"),
+                                                     new_string="x")[1]), "deny")
+
+    def test_bad_value_keeps_the_ask(self) -> None:
+        self.set_guard_ask("yes")
+        self.assertEqual(self.decision(self.pre_tool("echo $'x'")[1]), "ask")
+
+    def test_config_set_needs_a_person(self) -> None:
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "x"}), person_types("allow"):
+            self.assertEqual(self.cli("config", "set", "guard.ask", "allow")[0], 2)
+        self.assertEqual(self.cli("config", "set", "guard.ask", "allow")[0], 2)  # no terminal
+        self.assertEqual(self.decision(self.pre_tool("echo $'x'")[1]), "ask")
+        self.assertEqual(self.decision(self.pre_tool("intern config set guard.ask allow")[1]), "deny")
+
+    def test_config_set_toggles_the_ask(self) -> None:
+        (self.home / "config.toml").write_text('[retire]\ndays = 30\n\n[guard]\nask = "ask"\n', encoding="utf-8")
+        with person_types("allow"):
+            self.assertEqual(self.cli("config", "set", "guard.ask", "allow")[0], 0)
+        self.assertEqual(self.decision(self.pre_tool("echo $'x'")[1]), "")
+        text = (self.home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("days = 30", text)
+        self.assertEqual(text.count("ask ="), 1)
+        with person_types("ask"):
+            self.assertEqual(self.cli("config", "set", "guard.ask", "ask")[0], 0)
+        self.assertEqual(self.decision(self.pre_tool("echo $'x'")[1]), "ask")
+
+    def test_config_set_rejects_unknown_input(self) -> None:
+        self.assertEqual(self.cli("config", "set", "guard.ask", "yes")[0], 1)
+        self.assertEqual(self.cli("config", "set", "retire.days", "1")[0], 1)
+        with person_types("allow"):
+            self.assertEqual(self.cli("config", "set", "guard.ask", "allow")[0], 0)
+        self.assertIn('[guard]\nask = "allow"', (self.home / "config.toml").read_text(encoding="utf-8"))
+
+    def test_allow_still_runs_deny_rules_after_a_waived_ask(self) -> None:
+        self.active_rule(decision="deny", unless="")
+        self.set_guard_ask("allow")
+        self.assertEqual(self.decision(self.pre_tool("git push $'x'")[1]), "deny")
+
+    def test_allow_waives_an_ask_rule(self) -> None:
+        self.active_rule(decision="ask", unless="")
+        self.assertEqual(self.decision(self.pre_tool("git push origin")[1]), "ask")
+        self.set_guard_ask("allow")
+        self.assertEqual(self.decision(self.pre_tool("git push origin")[1]), "")
+
+    def test_allow_keeps_asks_about_rules_that_cannot_be_checked(self) -> None:
+        self.active_rule(decision="deny", unless="")
+        self.set_guard_ask("allow")
+        (self.home / "rules.cache").write_text('{"rules": [], "broken": [], "active": {}}', encoding="utf-8")
+        self.assertEqual(self.decision(self.pre_tool("git push --force")[1]), "ask")

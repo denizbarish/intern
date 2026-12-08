@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -33,7 +34,12 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
     # Set when Claude Code runs with CLAUDE_CONFIG_DIR pointing elsewhere; corrections are verified only
     # against transcripts in ~/.claude or this folder.
     "claude": {"config_dir": ""},
+    # "allow" lets a built-in ask (an unreadable command, a folder intern protects) and an ask rule
+    # through. Deny rules still run, and asks about rules that could not be checked stay (guard.run).
+    "guard": {"ask": "ask"},
 }
+
+GUARD_ASK_VALUES = ("ask", "allow")
 
 
 def global_home() -> Path:
@@ -97,4 +103,36 @@ def load(home: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
             if not ok:
                 raise ValueError(f"{path}: {section}.{key} must be a {type(expected).__name__}")
             settings[section][key] = value
+    if settings["guard"]["ask"] not in GUARD_ASK_VALUES:
+        raise ValueError(f"{path}: guard.ask must be one of {', '.join(GUARD_ASK_VALUES)}")
     return settings
+
+
+def set_guard_ask(value: str, home: Optional[Path] = None) -> Path:
+    """Write ``guard.ask = value`` into ``config.toml``, keeping every other line as it is."""
+    if value not in GUARD_ASK_VALUES:
+        raise ValueError(f"guard.ask must be one of {', '.join(GUARD_ASK_VALUES)}")
+    home = home or global_home()
+    path = home / "config.toml"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    line = f'ask = "{value}"'
+    section, start = None, None
+    for i, text in enumerate(lines):
+        stripped = text.strip()
+        if stripped.startswith("["):
+            section = stripped.strip("[]").strip()
+            if section == "guard":
+                start = i
+            continue
+        if section == "guard" and re.match(r"ask\s*=", stripped):
+            lines[i] = line
+            break
+    else:
+        if start is None:
+            lines += (["", "[guard]"] if lines else ["[guard]"]) + [line]
+        else:
+            lines.insert(start + 1, line)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    load(home)  # the file must still read; a broken one raises here
+    return path

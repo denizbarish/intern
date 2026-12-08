@@ -162,6 +162,7 @@ denies the obvious forms; the permission rules are what stop it); an agent with 
 | `intern promote <id> [--kind --tool --pattern --unless --decision --message --text]` | Propose a rule |
 | `intern rules [--all] [--json]` | Proposed and active rules |
 | `intern approve-rule <id>` / `reject <id>` / `disable-rule <id>` | Turn a rule on, down or off (you type the id) |
+| `intern config set guard.ask allow\|ask` | `allow`: the guard's questions pass without asking, deny stays (you type the value) |
 | `intern guard --test <rule> '<command or path>' [--tool T]` | Try a hook-check rule against an example |
 | `intern retire [--dry-run]` / `restore <id>` | Archive lessons unbroken for 90 days / bring one back |
 | `intern report [--since 30d] [--json\|--markdown]` | Exposures, violations, compliance, rule proposals |

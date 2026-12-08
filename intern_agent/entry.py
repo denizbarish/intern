@@ -32,7 +32,7 @@ def _pre_tool(stdin_text: str, distilling: bool = False) -> Optional[str]:
         return None  # let the full path report the bad input
     home = config.global_home()
     try:
-        decision = guard.run(home, data)
+        decision = guard.run(home, data, waive_asks=_asks_waived(home))
     except Exception as exc:  # noqa: BLE001 - fail closed: a broken guard asks, never lets the call through
         decision = json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "ask",
@@ -52,6 +52,16 @@ def _pre_tool(stdin_text: str, distilling: bool = False) -> Optional[str]:
         if tools is None or tool in tools:
             return None
     return ""
+
+
+def _asks_waived(home: Path) -> bool:
+    """``guard.ask = "allow"`` in config.toml. An unreadable config keeps every ask."""
+    from . import config
+
+    try:
+        return config.load(home)["guard"]["ask"] == "allow"
+    except Exception:  # noqa: BLE001 - fail closed
+        return False
 
 
 def _fail_closed(event: str, agent: str, exc: Exception) -> str:

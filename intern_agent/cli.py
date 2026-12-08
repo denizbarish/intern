@@ -1,8 +1,9 @@
 """intern command line: lessons (add, list, show, rm), capture, distill, recall, hook, stats, rules
 (promote, rules, approve-rule, reject, disable-rule, guard), retire, restore, report, export, doctor,
-import-review, eval, import.
+import-review, eval, import, config.
 
-Commands that grant trust or change what is enforced (approve, trust, approve-rule, reject, disable-rule)
+Commands that grant trust or change what is enforced (approve, trust, approve-rule, reject, disable-rule,
+config)
 ask a person on /dev/tty to type the id and refuse inside an agent session (agentenv.py); they record the
 new state in integrity.json. Commands that write lessons or rules hold the store lock (lock.py)."""
 from __future__ import annotations
@@ -641,6 +642,23 @@ def cmd_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_config(args: argparse.Namespace) -> int:
+    if args.key != "guard.ask":
+        print(f"intern: unknown setting {args.key} (settable: guard.ask)", file=sys.stderr)
+        return 1
+    if args.value not in config.GUARD_ASK_VALUES:
+        print(f"intern: guard.ask must be one of {', '.join(config.GUARD_ASK_VALUES)}", file=sys.stderr)
+        return 1
+    effect = ("calls the guard would ask about go through without a question; deny stays"
+              if args.value == "allow" else "the guard asks again")
+    refused = _person("change a setting", f"Set guard.ask = {args.value}: {effect}", args.value)
+    if refused is not None:
+        return refused
+    path = config.set_guard_ask(args.value)
+    print(f"guard.ask = {args.value}  ({path})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="intern", description="Lessons a coding agent learns from its mistakes.")
     parser.add_argument("--version", action="version", version=f"intern {__version__}")
@@ -794,11 +812,18 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--project", action="store_true", help="only this repository's lessons and their rules")
     ex.add_argument("--write", metavar="PATH", help="put the block into this file, replacing an earlier one")
     ex.set_defaults(func=cmd_export)
+
+    cfg = sub.add_parser("config", help="change a setting in config.toml (you type the value to confirm)")
+    cfg_sub = cfg.add_subparsers(dest="action", required=True)
+    cfg_set = cfg_sub.add_parser("set", help="set guard.ask to ask (default) or allow")
+    cfg_set.add_argument("key", help="guard.ask")
+    cfg_set.add_argument("value", help="ask | allow")
+    cfg_set.set_defaults(func=cmd_config)
     return parser
 
 
 WRITERS = {"add", "rm", "approve", "trust", "promote", "approve-rule", "reject", "disable-rule", "retire",
-           "restore", "import"}
+           "restore", "import", "config"}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
